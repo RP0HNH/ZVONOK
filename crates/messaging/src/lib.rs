@@ -1007,7 +1007,10 @@ impl Host {
         }
         conn.execute(
             "INSERT INTO friend_requests(user_id, direction, login, avatar_b64, created_ms)
-             VALUES(?1, 'in', ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+             VALUES(?1, 'in', ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 direction=CASE WHEN direction='out' THEN 'both' ELSE direction END,
+                 login=excluded.login, avatar_b64=excluded.avatar_b64",
             rusqlite::params![
                 peer.to_hex(),
                 profile.login,
@@ -1031,7 +1034,7 @@ impl Host {
         let conn = self.storage.lock();
         let exists: bool = conn
             .query_row(
-                "SELECT 1 FROM friend_requests WHERE user_id = ?1 AND direction = 'in'",
+                "SELECT 1 FROM friend_requests WHERE user_id = ?1 AND direction IN ('in','both')",
                 [peer.to_hex()],
                 |_| Ok(()),
             )
@@ -1065,7 +1068,8 @@ impl Host {
         anyhow::ensure!(!self.is_blocked(user), "Пользователь заблокирован");
         self.storage.lock().execute(
             "INSERT INTO friend_requests(user_id,direction,login,created_ms)
-        VALUES(?1,'out','',?2) ON CONFLICT DO NOTHING",
+        VALUES(?1,'out','',?2) ON CONFLICT(user_id) DO UPDATE SET direction='both'
+        WHERE direction='in'",
             rusqlite::params![user.to_hex(), common::now_utc_ms()],
         )?;
         Ok(())
@@ -1077,7 +1081,7 @@ impl Host {
             "Недопустимый профиль"
         );
         let requested: bool = self.storage.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM friend_requests WHERE user_id=?1 AND direction='out')",
+            "SELECT EXISTS(SELECT 1 FROM friend_requests WHERE user_id=?1 AND direction IN ('out','both'))",
             [peer.to_hex()],
             |r| r.get(0),
         )?;
@@ -1123,7 +1127,7 @@ impl Host {
         let conn = self.storage.lock();
         let Ok(mut stmt) = conn.prepare(
             "SELECT user_id,login,avatar_b64 FROM friend_requests r
-             WHERE direction='in'
+             WHERE direction IN ('in','both')
              AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id=r.user_id)
              ORDER BY created_ms DESC",
         ) else {

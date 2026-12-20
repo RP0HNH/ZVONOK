@@ -558,3 +558,30 @@ fn friends_require_consent_and_matching_identity() {
     s.host.friend_accepted(uid(2), p).unwrap();
     assert_eq!(s.host.friends_list().len(), 1);
 }
+
+#[test]
+fn crossed_requests_remain_visible_until_confirmed() {
+    for outgoing_first in [true, false] {
+        let s = Stand::new();
+        let other = profile(uid(2), "Вера");
+        if outgoing_first {
+            s.host.outgoing_request(uid(2)).unwrap();
+        }
+        s.host.friend_request(uid(2), other.clone()).unwrap();
+        s.host.outgoing_request(uid(2)).unwrap();
+        s.host.friend_request(uid(2), other.clone()).unwrap();
+        let pending = s.host.incoming_friend_requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].login, "Вера");
+        assert!(s.host.friends_list().is_empty());
+        if outgoing_first {
+            s.host
+                .friend_response(uid(2), true, profile(uid(1), "Анна"))
+                .unwrap();
+        } else {
+            s.host.friend_accepted(uid(2), other).unwrap();
+        }
+        assert!(s.host.incoming_friend_requests().is_empty());
+        assert_eq!(s.host.friends_list().len(), 1);
+    }
+}

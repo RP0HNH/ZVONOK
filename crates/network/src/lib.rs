@@ -252,7 +252,10 @@ pub mod node {
     type PendingMap =
         Arc<Mutex<HashMap<(UserId, u64), oneshot::Sender<Result<ResponseBody, ProtoError>>>>>;
 
+    type DialLocks = HashMap<UserId, std::sync::Weak<AsyncMutex<()>>>;
     pub struct Node {
+        pub(crate) starting: AsyncMutex<()>,
+        pub(crate) dialing: Mutex<DialLocks>,
         pub self_id: UserId,
         pub peers: Arc<Mutex<HashMap<UserId, PeerHandle>>>,
         pending: PendingMap,
@@ -272,6 +275,8 @@ pub mod node {
             disconnects_tx: mpsc::Sender<UserId>,
         ) -> Arc<Self> {
             Arc::new(Node {
+                starting: AsyncMutex::new(()),
+                dialing: Mutex::new(HashMap::new()),
                 self_id: identity.user_id(),
                 peers: Arc::new(Mutex::new(HashMap::new())),
                 pending: Arc::new(Mutex::new(HashMap::new())),

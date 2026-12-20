@@ -1385,3 +1385,72 @@ fn ctrl_esc_guard_lives_only_while_control_allowed() {
         assert!(c.screen_host.is_none());
     }
 }
+
+#[test]
+#[ignore = "Uses a public iroh relay with disposable identities"]
+fn public_relay_friend_request_without_ip_or_lookup() {
+    // No IP transport or DNS address publication: the second attempt must
+    // use the configured relay, with peer identity still checked by ZVONOK.
+    use iroh::RelayMode;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,network=info,iroh::socket::transports::relay=info")
+        .try_init();
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, backend_a) = dir.peer(&rt, "Origin");
+    let (b, backend_b) = dir.peer(&rt, "Recipient");
+    let first = a.lock().node.clone();
+    let second = b.lock().node.clone();
+    let aid = first.self_id;
+    let bid = second.self_id;
+    let address = network::overlay::contact_code(&b.lock().identity.public_key().to_bytes());
+    backend_a.run();
+    backend_b.run();
+    rt.block_on(async {
+        for node in [&first, &second] {
+            let builder = network::overlay::internet_builder()
+                .clear_ip_transports()
+                .clear_address_lookup()
+                .relay_mode(RelayMode::Custom(
+                    iroh::defaults::prod::default_eu_relay().into(),
+                ));
+            node.start_overlay_with(builder).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), node.overlay_online())
+                .await
+                .unwrap();
+            assert!(node.relay_connected());
+        }
+    });
+    let started = Instant::now();
+    a.lock()
+        .cmd_tx
+        .send(Cmd::FriendRequestAddr(address))
+        .unwrap();
+    while !b.lock().friend_requests.iter().any(|r| r.user_id == aid) {
+        assert!(
+            started.elapsed() < Duration::from_secs(58),
+            "Нет приглашения: {:?}",
+            a.lock()
+                .toasts
+                .iter()
+                .map(|t| t.text.clone())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        first.peers.lock()[&bid]
+            .media
+            .as_ref()
+            .unwrap()
+            .route_name(),
+        "Ретранслятор"
+    );
+    b.lock().cmd_tx.send(Cmd::FriendAccept(aid)).unwrap();
+    wait_for(|| a.lock().friends.iter().any(|f| f.profile.user_id == bid));
+    assert!(b.lock().friend_requests.is_empty());
+    println!(
+        "Friend request delivered and accepted over public relay in {:?}",
+        started.elapsed()
+    );
+}

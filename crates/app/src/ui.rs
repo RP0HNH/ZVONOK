@@ -1475,6 +1475,7 @@ mod tests {
         let settings = Settings {
             tcp_port: 47999,
             discovery: false,
+            internet: false,
             login: "Елена".into(),
             ..Default::default()
         };

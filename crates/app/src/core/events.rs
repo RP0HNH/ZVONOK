@@ -594,6 +594,7 @@ pub(super) fn apply_event(c: &mut Core, from: UserId, ev: Event) {
             if c.host.friend_accepted(from, profile.clone()).is_err() {
                 return;
             }
+            c.friend_requests.retain(|p| p.user_id != from);
             if !c.friends.iter().any(|f| f.profile.user_id == from) {
                 c.friends.push(FriendView {
                     profile,

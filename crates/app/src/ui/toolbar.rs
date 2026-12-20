@@ -208,7 +208,7 @@ impl ZvonokApp {
                 c.self_profile(),
                 c.node.connected().len(),
                 c.mic_test,
-                c.node.overlay_enabled(),
+                c.settings.internet,
                 c.settings.mic_muted,
             )
         };

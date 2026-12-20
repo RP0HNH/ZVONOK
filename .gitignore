@@ -46,3 +46,4 @@ profile-copy.png
 .idea/
 Thumbs.db
 desktop.ini
+/node_modules/

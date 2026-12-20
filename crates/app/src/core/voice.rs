@@ -82,38 +82,20 @@ pub(super) fn apply_mic(c: &mut Core, muted: bool) {
     }
 }
 
-fn voice_addr(c: &Core, user: UserId, port: u16) -> Option<SocketAddr> {
-    c.node
-        .peers
-        .lock()
-        .get(&user)
-        .map(|h| SocketAddr::new(h.addr.ip(), port))
-        .or_else(|| {
-            c.addr_book
-                .get(&user)
-                .map(|a| SocketAddr::new(a.ip(), port))
-        })
-}
-
 pub(super) fn add_voice_peer(c: &mut Core, user: UserId, port: u16) {
     if port == 0 || user == c.identity.user_id() {
         return;
     }
     let Some(engine) = &c.engine else { return };
-    let bridge = c.node.peers.lock().get(&user).and_then(|p| p.media.clone());
-    if let Some(bridge) = bridge {
-        if let Ok(addr) = bridge.media_addr(network::overlay::MediaLane::Voice, c.actual_voice_port)
-        {
-            engine.shared.add_peer(ssrc_of(user), addr);
+    if let Some(route) = c.node.route(user) {
+        match route.media_destination(
+            network::overlay::MediaLane::Voice,
+            c.actual_voice_port,
+            port,
+        ) {
+            Ok(addr) => engine.shared.add_peer(ssrc_of(user), addr),
+            Err(error) => tracing::warn!(%error,"Нет маршрута голоса"),
         }
-    } else if let Some(addr) = voice_addr(c, user, port) {
-        engine.shared.add_peer(ssrc_of(user), addr);
-    } else {
-        tracing::warn!(
-            ssrc = ssrc_of(user),
-            udp_port = port,
-            "голосовой UDP: неизвестен IP участника"
-        );
     }
 }
 
@@ -279,7 +261,7 @@ pub(super) fn prune_calls(c: &mut Core, disconnected: Option<UserId>) {
     }
 }
 
-fn ensure_voice_routes(c: &mut Core) {
+pub(super) fn ensure_voice_routes(c: &mut Core) {
     let Some(call) = c.call.active.as_ref() else {
         return;
     };
@@ -292,23 +274,28 @@ fn ensure_voice_routes(c: &mut Core) {
             continue;
         }
         // A single initiator for each pair also avoids racing two overlay handshakes.
-        if me > id {
+        if me > id
+            || c.node.is_dialing(id)
+            || c.host.is_blocked(id)
+            || c.last_attempt
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+        {
             continue;
         }
-        let key = peer
+        c.last_attempt.insert(id, std::time::Instant::now());
+        let mut dest = c.destination(id);
+        dest.key = peer
             .network_key
-            .filter(|key| crypto::user_id_from_public_key(key) == id);
+            .filter(|key| crypto::user_id_from_public_key(key) == id)
+            .or(dest.key);
+        dest.lan = dest.lan.or(peer.address);
+        if c.settings.relay_only && c.node.overlay_enabled() && dest.key.is_some() {
+            dest.lan = None;
+        }
         let node = c.node.clone();
         tokio::spawn(async move {
-            if let Some(addr) = peer.address {
-                if matches!(tokio::time::timeout(std::time::Duration::from_secs(2),node.connect(addr)).await, Ok(Ok(actual)) if actual==id)
-                {
-                    return;
-                }
-            }
-            if let Some(key) = key {
-                let _ = node.connect_overlay(key).await;
-            }
+            let _ = node.connect_virtual(dest).await;
         });
     }
 }

@@ -265,9 +265,12 @@ impl ZvonokApp {
                     )
                 };
                 peers.sort_by(|a, b| a.login.cmp(&b.login));
-                ui.label(title("Добавление через интернет",16.));
-                ui.weak("Попросите друга нажать на свой профиль и прислать код zv1. Для разных городов IP и адрес ретранслятора не нужны.");
-                ui.label(title("Устройства в локальной сети", 16.0));
+                ui.label(title("Виртуальная сеть ZVONOK",16.));
+                ui.weak("В другом городе? Попросите друга нажать на свой профиль внизу окна и прислать приглашение.");
+                ui.add(egui::TextEdit::singleline(&mut self.connect_addr)
+                    .hint_text("Приглашение zv://, код zv1 или IP:порт").desired_width(f32::INFINITY));
+                ui.separator();
+                ui.label(title("Рядом в LAN",16.));
                 if peers.is_empty() {
                     ui.weak(if on {
                         "В локальной сети никого нет."
@@ -293,12 +296,6 @@ impl ZvonokApp {
                         }
                     });
                 ui.separator();
-                ui.label("Код друга, LAN-адрес или известный ID");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.connect_addr)
-                        .hint_text("Код друга zv1-… или IP:порт")
-                        .desired_width(f32::INFINITY),
-                );
                 ui.horizontal_wrapped(|ui| {
                     let ready = !self.connect_addr.trim().is_empty();
                     if ui.add_enabled(ready, primary(ui, ADD_FRIEND)).clicked() {
@@ -352,6 +349,14 @@ impl ZvonokApp {
                         ui.label(title(&login, 18.0));
                         ui.label(status_label(status, online));
                         ui.label(muted(ui, &format!("ID: {}", user.short())));
+                        let addr = network::vlan::Address::from(user).to_string();
+                        if ui
+                            .link(&addr)
+                            .on_hover_text("Скопировать адрес внутри ZVONOK")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(addr);
+                        }
                     });
                 });
                 ui.add_space(6.0);

@@ -41,70 +41,58 @@ fn bind_reusable(port: u16) -> Result<UdpSocket> {
     Ok(sock.into())
 }
 
-/// Запускает анонсы и приём. `profile_rx` даёт актуальные логин/статус.
-pub fn start(
+/// The same switch controls both sending and receiving. A busy discovery
+/// port must not prevent virtual connections or manual TCP connections.
+pub async fn run(
     user_id_hex: String,
     tcp_port: u16,
     mut profile_rx: tokio::sync::watch::Receiver<(String, String)>,
     seen_tx: mpsc::Sender<SeenPeer>,
-) -> Result<()> {
-    let sock = bind_reusable(DISCOVERY_PORT)?;
-    let sock = std::sync::Arc::new(tokio::net::UdpSocket::from_std(sock)?);
-    let send_sock = sock.clone();
-
-    // Приём анонсов.
-    {
-        let sock = sock.clone();
-        let self_id = user_id_hex.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
-                if let Ok(a) = serde_json::from_slice::<Announce>(&buf[..n]) {
-                    if a.magic != "ZVONOK-DISCOVER-1"
-                        || a.protocol_version != PROTOCOL_VERSION
-                        || a.user_id_hex == self_id
-                    {
+    mut enabled: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        if enabled.wait_for(|on| *on).await.is_err() {
+            return;
+        }
+        let socket =
+            bind_reusable(DISCOVERY_PORT).and_then(|s| Ok(tokio::net::UdpSocket::from_std(s)?));
+        let Ok(socket) = socket else {
+            tokio::select! {
+                _=tokio::time::sleep(std::time::Duration::from_secs(10))=>{},
+                changed=enabled.changed()=>if changed.is_err(){return;},
+            }
+            continue;
+        };
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                changed=enabled.changed()=>{if changed.is_err(){return;} break;},
+                _=seen_tx.closed()=>return,
+                _=ticker.tick()=>{
+                    let (login,status)=profile_rx.borrow_and_update().clone();
+                    let a=Announce{magic:"ZVONOK-DISCOVER-1".into(), protocol_version:PROTOCOL_VERSION,
+                        user_id_hex:user_id_hex.clone(), login,tcp_port,status};
+                    if let Ok(bytes)=serde_json::to_vec(&a){
+                        for target in broadcast_targets(){let _=socket.send_to(&bytes,target).await;}
+                    }
+                }
+                received=socket.recv_from(&mut buf)=>{
+                    let Ok((n,from))=received else {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        break;
+                    };
+                    let Ok(a)=serde_json::from_slice::<Announce>(&buf[..n]) else {continue};
+                    if a.magic!="ZVONOK-DISCOVER-1" || a.protocol_version!=PROTOCOL_VERSION
+                        || a.user_id_hex==user_id_hex || a.tcp_port==0 || common::UserId::from_hex(&a.user_id_hex).is_none() {
                         continue;
                     }
-                    let _ = seen_tx
-                        .send(SeenPeer {
-                            user_id_hex: a.user_id_hex,
-                            login: a.login,
-                            addr: from,
-                            tcp_port: a.tcp_port,
-                            status: a.status,
-                            last_seen: std::time::Instant::now(),
-                        })
-                        .await;
+                    let _=seen_tx.try_send(SeenPeer{user_id_hex:a.user_id_hex,login:a.login,addr:from,
+                        tcp_port:a.tcp_port,status:a.status,last_seen:std::time::Instant::now()});
                 }
             }
-        });
-    }
-
-    // Периодические анонсы.
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
-        loop {
-            ticker.tick().await;
-            let (login, status) = profile_rx.borrow_and_update().clone();
-            let a = Announce {
-                magic: "ZVONOK-DISCOVER-1".into(),
-                protocol_version: PROTOCOL_VERSION,
-                user_id_hex: user_id_hex.clone(),
-                login,
-                tcp_port,
-                status,
-            };
-            let Ok(bytes) = serde_json::to_vec(&a) else {
-                continue;
-            };
-            let targets = broadcast_targets();
-            for t in targets {
-                let _ = send_sock.send_to(&bytes, t).await;
-            }
         }
-    });
-    Ok(())
+    }
 }
 
 /// Локальные IPv4-адреса машины (без loopback) — для показа пользователю

@@ -17,6 +17,7 @@ use snow::{Builder, HandshakeState, TransportState};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod overlay;
+pub mod vlan;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -227,6 +228,7 @@ pub mod node {
         pub addr: std::net::SocketAddr,
         pub public_key: [u8; 32],
         pub media: Option<Arc<overlay::MediaBridge>>,
+        retire: Arc<tokio::sync::Notify>,
     }
 
     /// Предпочитаемый порт, при занятости — следующий свободный, затем порт ОС.
@@ -324,12 +326,23 @@ pub mod node {
         }
 
         pub async fn connect(self: &Arc<Self>, addr: std::net::SocketAddr) -> Result<UserId> {
+            self.connect_lan(addr, None).await
+        }
+
+        pub(crate) async fn connect_lan(
+            self: &Arc<Self>,
+            addr: std::net::SocketAddr,
+            expected: Option<UserId>,
+        ) -> Result<UserId> {
             let ch = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
+                std::time::Duration::from_secs(if expected.is_some() { 2 } else { 6 }),
                 SecureChannel::connect(addr, &self.identity),
             )
             .await??;
             let peer = ch.peer_id;
+            if expected.is_some_and(|id| id != peer) {
+                bail!("По адресу LAN ответил другой пользователь");
+            }
             if peer == self.self_id {
                 bail!("подключение к самому себе");
             }
@@ -348,6 +361,7 @@ pub mod node {
             let peer = ch.peer_id;
             let ch = Arc::new(ch);
             let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(1024);
+            let retire = Arc::new(tokio::sync::Notify::new());
             if peer == self.self_id {
                 return;
             }
@@ -356,7 +370,8 @@ pub mod node {
                 // При одновременном соединении обе стороны выбирают один канал.
                 if let Some(existing) = peers.get(&peer) {
                     let prefer_existing = if existing.media.is_some() != ch.media.is_some() {
-                        existing.media.is_some()
+                        // A verified TCP path on the LAN wins over an overlay path.
+                        existing.media.is_none()
                     } else {
                         (self.self_id < peer) != ready.is_some()
                     };
@@ -367,15 +382,18 @@ pub mod node {
                         return;
                     }
                 }
-                peers.insert(
+                if let Some(previous) = peers.insert(
                     peer,
                     PeerHandle {
+                        retire: retire.clone(),
                         tx: out_tx.clone(),
                         addr: ch.peer_addr,
                         public_key: ch.peer_key,
                         media: ch.media.clone(),
                     },
-                );
+                ) {
+                    previous.retire.notify_one();
+                }
             }
             if let Some(tx) = ready {
                 let _ = tx.send(());
@@ -394,9 +412,9 @@ pub mod node {
                 })
             };
             loop {
-                let msg = match ch.recv_msg().await {
-                    Ok(m) => m,
-                    Err(_) => break,
+                let msg = tokio::select! {
+                    _=retire.notified()=>break,
+                    msg=ch.recv_msg()=>match msg {Ok(m)=>m,Err(_)=>break}
                 };
                 let wire: Wire = match serde_json::from_slice(&msg) {
                     Ok(w) => w,

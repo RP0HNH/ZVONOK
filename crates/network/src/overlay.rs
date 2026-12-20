@@ -330,23 +330,12 @@ impl Node {
             .context("Межсетевой режим недоступен")?;
         anyhow::ensure!(address.id != endpoint.id(), "подключение к самому себе");
         let remote = crypto::user_id_from_public_key(address.id.as_bytes());
-        let lock = {
-            let mut dialing = self.dialing.lock();
-            dialing.retain(|_, entry| entry.strong_count() > 0);
-            let slot = dialing.entry(remote).or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                *slot = Arc::downgrade(&lock);
-                lock
-            })
-        };
-        let _dial = lock.lock().await;
         let connected = || {
             self.peers.lock().get(&remote).is_some_and(|p| {
                 !p.tx.is_closed()
                     && p.media
                         .as_ref()
-                        .is_some_and(|m| m.connection.close_reason().is_none())
+                        .is_none_or(|m| m.connection.close_reason().is_none())
             })
         };
         if connected() {
@@ -484,7 +473,13 @@ mod tests {
         let code = contact_code(&key);
         let mut result = Err(anyhow::anyhow!("Публикация адреса ещё не завершена"));
         for _ in 0..3 {
-            result = a.connect_overlay(parse_contact_code(&code).unwrap()).await;
+            result = a
+                .connect_virtual(crate::vlan::Destination {
+                    id: b.self_id,
+                    key: parse_contact_code(&code),
+                    lan: None,
+                })
+                .await;
             if result.is_ok() {
                 break;
             }

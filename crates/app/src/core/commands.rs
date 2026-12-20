@@ -359,6 +359,17 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
             let mut c = core.lock();
             c.save_settings();
             broadcast_presence(&mut c);
+            let enabled = c.settings.discovery;
+            c.discovery_tx.send_if_modified(|value| {
+                if *value == enabled {
+                    return false;
+                }
+                *value = enabled;
+                true
+            });
+            if !enabled {
+                c.discovered.clear();
+            }
             let _ = c.host.remember_profile(&c.self_profile());
             let _ = c
                 .profile_tx
@@ -573,85 +584,92 @@ async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
 
 async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
     let addr = addr.trim();
-    let code = network::overlay::parse_contact_code(addr);
-    let known = code
-        .as_ref()
-        .map(crypto::user_id_from_public_key)
-        .or_else(|| UserId::from_hex(addr));
-    let (node, profile, sock, key, relay_only) = {
-        let c = core.lock();
-        let sock = if let Some(id) = known {
-            c.addr_book.get(&id).copied()
-        } else {
-            addr.parse::<SocketAddr>()
-                .ok()
-                .or_else(|| addr.parse().ok().map(|ip| SocketAddr::new(ip, 47778)))
-        }
-        .filter(|a| a.port() != 0);
-        let key = code.or_else(|| {
-            known
-                .and_then(|id| c.settings.contact_keys.get(&id.to_hex()))
-                .and_then(|code| network::overlay::parse_contact_code(code))
-        });
-        (
-            c.node.clone(),
-            c.self_profile(),
-            sock,
-            key,
-            c.settings.relay_only,
-        )
-    };
-    if known == Some(node.self_id) {
-        core.lock()
-            .toast("Это ваш код. Вставьте код друга.", ToastKind::Error);
-        return;
-    }
-    if key.is_some() && !node.overlay_enabled() && !enable_internet(core).await {
-        return;
-    }
-    if key.is_some() && known.is_some_and(|id| !node.is_connected(id)) {
-        core.lock()
-            .toast("Ищем друга через интернет…", ToastKind::Info);
-    }
-    let connected = known.filter(|u| node.is_connected(*u)).or_else(|| {
-        sock.and_then(|address| {
-            node.peers
-                .lock()
-                .iter()
-                .find(|(_, p)| p.addr == address)
-                .map(|(id, _)| *id)
-        })
-    });
-    let connected = connected.filter(|peer| {
-        code.is_none()
-            || node
-                .peers
-                .lock()
-                .get(peer)
-                .is_some_and(|p| p.media.is_some())
-    });
-    let result = if let Some(peer) = connected {
-        Ok(peer)
-    } else if let Some(key) = key {
-        match node.connect_overlay(key).await {
-            Ok(id) => Ok(id),
-            Err(error) => {
-                // A stale local IP must not hide a WAN error or receive a request.
-                if let Some(sock) = sock.filter(|_| !relay_only) {
-                    match node.connect(sock).await {
-                        Ok(id) if Some(id) == known => Ok(id),
-                        _ => Err(error),
-                    }
-                } else {
-                    Err(error)
+    let (node, profile, dest, sock) = {
+        let mut c = core.lock();
+        let (known, code) = if addr.starts_with("zv://") {
+            match c.resolve_virtual(addr) {
+                Ok((id, key)) => (Some(id), key),
+                Err(e) => {
+                    c.toast(e.to_string(), ToastKind::Error);
+                    return;
                 }
+            }
+        } else {
+            let code = network::overlay::parse_contact_code(addr);
+            (
+                code.as_ref()
+                    .map(crypto::user_id_from_public_key)
+                    .or_else(|| UserId::from_hex(addr)),
+                code,
+            )
+        };
+        if let Some(id) = known {
+            if id == c.identity.user_id() {
+                c.toast(
+                    "Это ваш адрес. Вставьте приглашение друга.",
+                    ToastKind::Error,
+                );
+                return;
+            }
+            if c.host.is_blocked(id) {
+                c.toast("Пользователь заблокирован", ToastKind::Error);
+                return;
+            }
+        }
+        let dest = known.map(|id| {
+            let mut dest = c.destination(id);
+            dest.key = code.or(dest.key);
+            if c.settings.relay_only && dest.key.is_some() && c.settings.internet {
+                dest.lan = None;
+            }
+            dest
+        });
+        let sock = addr
+            .parse::<SocketAddr>()
+            .ok()
+            .or_else(|| addr.parse().ok().map(|ip| SocketAddr::new(ip, 47778)))
+            .filter(|a| a.port() != 0);
+        (c.node.clone(), c.self_profile(), dest, sock)
+    };
+    let known = dest.map(|d| d.id);
+    let result = if let Some(mut target) = dest {
+        if !node.is_connected(target.id) {
+            core.lock()
+                .toast("Подключаемся к виртуальной сети…", ToastKind::Info);
+        }
+        let needs_internet =
+            target.key.is_some() && !node.overlay_enabled() && !node.is_connected(target.id);
+        let first = if needs_internet && target.lan.is_none() {
+            None
+        } else {
+            Some(node.connect_virtual(target).await)
+        };
+        match first {
+            Some(Ok(id)) => Ok(id),
+            Some(Err(e)) if !needs_internet => Err(e),
+            _ => {
+                if !enable_internet(core).await {
+                    return;
+                }
+                target.lan = None;
+                node.connect_virtual(target).await
             }
         }
     } else if let Some(sock) = sock {
-        node.connect(sock).await
+        let connected = node
+            .peers
+            .lock()
+            .iter()
+            .find(|(_, p)| p.addr == sock && p.media.is_none())
+            .map(|(id, _)| *id);
+        if let Some(id) = connected {
+            Ok(id)
+        } else {
+            node.connect(sock).await
+        }
     } else {
         Err(anyhow::anyhow!(
-            "Укажите код друга zv1 или локальный IP:порт"
+            "Укажите приглашение zv://, код zv1 или IP:порт"
         ))
     };
     match result {
@@ -666,11 +684,8 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                     let result = node.request(peer, message.clone(), timeout).await;
                     if result.is_err() && !node.is_connected(peer) {
                         // Only retry idempotent Hello and invitation after a dropped channel.
-                        if let Some(key) = key {
-                            anyhow::ensure!(
-                                node.connect_overlay(key).await? == peer,
-                                "ID узла не совпадает"
-                            );
+                        if let Some(target) = dest {
+                            node.connect_virtual(target).await?;
                             return node.request(peer, message, timeout).await;
                         }
                     }
@@ -701,12 +716,7 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                     if let Some(sock) = sock {
                         c.addr_book.insert(peer, sock);
                     }
-                    if let Some(key) = key {
-                        c.settings
-                            .contact_keys
-                            .insert(peer.to_hex(), network::overlay::contact_code(&key));
-                        c.save_settings();
-                    }
+                    c.remember_contact_key(peer);
                     if add {
                         c.host.outgoing_request(peer)?;
                     }
@@ -740,7 +750,7 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
 }
 
 async fn respond_to_invite(core: &Arc<Mutex<Core>>, chat_id: ChatId, token: String, accept: bool) {
-    let (host_id, addr, node) = {
+    let (host_id, dest, node) = {
         let mut c = core.lock();
         let Some(host) = c
             .invites
@@ -754,18 +764,10 @@ async fn respond_to_invite(core: &Arc<Mutex<Core>>, chat_id: ChatId, token: Stri
             return;
         }
         c.repaint();
-        (
-            host,
-            c.peer_contact(host).unwrap_or_default(),
-            c.node.clone(),
-        )
+        (host, c.destination(host), c.node.clone())
     };
     if !node.is_connected(host_id) {
-        if let Some(key) = network::overlay::parse_contact_code(&addr) {
-            let _ = node.connect_overlay(key).await;
-        } else if let Ok(sock) = addr.parse::<SocketAddr>() {
-            let _ = node.connect(sock).await;
-        }
+        let _ = node.connect_virtual(dest).await;
     }
     let req = if accept {
         Request::AcceptInvite {

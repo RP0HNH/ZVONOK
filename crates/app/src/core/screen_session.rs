@@ -272,12 +272,10 @@ pub async fn accept(c: &Arc<Mutex<Core>>) {
         core.incoming_screen.take()
     };
     let Some(inc) = inc else { return };
-    let addr = c
-        .lock()
-        .addr_book
-        .get(&inc.from.user_id)
-        .copied()
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let Some(route) = c.lock().node.route(inc.from.user_id) else {
+        return;
+    };
+    let addr = route.addr;
     let handle = match ::screen::viewer::start(0, inc.key, inc.width, inc.height, addr) {
         Ok(h) => h,
         Err(e) => {
@@ -380,18 +378,13 @@ pub fn answer_received(c: &mut Core, peer: UserId, session_id: &str, accept: boo
         }
         return;
     }
-    let bridge = overlay(&c.node, peer);
-    let relayed = bridge
-        .as_ref()
-        .is_some_and(|p| p.route_name() == "Ретранслятор");
-    let dest = if let Some(bridge) = &bridge {
-        bridge.media_addr(MediaLane::Screen, 0).ok()
-    } else {
-        c.addr_book
-            .get(&peer)
-            .copied()
-            .map(|addr| SocketAddr::new(addr.ip(), udp_port))
+    let Some(route) = c.node.route(peer) else {
+        c.toast("Нет соединения со зрителем", ToastKind::Error);
+        return;
     };
+    let relayed = route.route_name() == "Ретранслятор";
+    let dest = route.media_destination(MediaLane::Screen, 0, udp_port).ok();
+    let bridge = route.media;
     let Some(dest) = dest else {
         c.toast("Нет маршрута видео", ToastKind::Error);
         return;

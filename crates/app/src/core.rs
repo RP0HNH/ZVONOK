@@ -13,7 +13,7 @@ use network::node::{IncomingRequest, Node};
 use parking_lot::Mutex;
 use protocol::*;
 mod voice;
-use voice::{add_voice_peer, decode_key, end_call};
+use voice::{decode_key, end_call};
 mod history;
 use history::{load_history_async, submit_message};
 mod events;
@@ -551,6 +551,7 @@ pub struct Core {
     audio_ev_rx: crossbeam_channel::Receiver<AudioEvent>,
     audio_ev_tx: crossbeam_channel::Sender<AudioEvent>,
     last_attempt: HashMap<UserId, std::time::Instant>,
+    discovery_tx: tokio::sync::watch::Sender<bool>,
     profile_tx: tokio::sync::watch::Sender<(String, String)>,
     timer_guard: Option<screen::timer::TimerGuard>,
 }
@@ -606,17 +607,48 @@ impl Core {
         }
     }
 
+    pub fn destination(&self, id: UserId) -> network::vlan::Destination {
+        let hex = id.to_hex();
+        let key = self
+            .settings
+            .contact_keys
+            .get(&hex)
+            .and_then(|code| network::overlay::parse_contact_code(code))
+            .filter(|key| crypto::user_id_from_public_key(key) == id)
+            .or_else(|| self.node.route(id).map(|p| p.public_key));
+        let lan = self
+            .discovered
+            .get(&hex)
+            .filter(|p| self.settings.discovery && p.last_seen.elapsed().as_secs() < 12)
+            .map(|p| SocketAddr::new(p.addr.ip(), p.tcp_port))
+            .or_else(|| self.addr_book.get(&id).copied());
+        network::vlan::Destination { id, lan, key }
+    }
+
+    fn resolve_virtual(&self, addr: &str) -> Result<(UserId, Option<[u8; 32]>)> {
+        let known = std::iter::once(self.identity.user_id())
+            .chain(self.friends.iter().map(|f| f.profile.user_id))
+            .chain(self.chats.values().map(|chat| chat.host))
+            .chain(self.node.connected())
+            .chain(
+                self.settings
+                    .contact_keys
+                    .keys()
+                    .filter_map(|s| UserId::from_hex(s)),
+            );
+        network::vlan::resolve(addr, known)
+    }
+
     pub fn peer_contact(&self, user: UserId) -> Option<String> {
-        let handle = self.node.peers.lock().get(&user).cloned();
-        if let Some(p) = handle.as_ref().filter(|p| p.media.is_some()) {
-            return Some(network::overlay::contact_code(&p.public_key));
+        let dest = self.destination(user);
+        if self.node.route(user).is_some_and(|p| p.media.is_none()) {
+            if let Some(addr) = dest.lan {
+                return Some(addr.to_string());
+            }
         }
-        self.addr_book
-            .get(&user)
-            .or_else(|| handle.as_ref().map(|p| &p.addr))
-            .filter(|addr| addr.port() != 0)
-            .map(ToString::to_string)
-            .or_else(|| self.settings.contact_keys.get(&user.to_hex()).cloned())
+        dest.key
+            .map(|key| network::overlay::contact_code(&key))
+            .or_else(|| dest.lan.map(|addr| addr.to_string()))
     }
 
     pub fn remember_contact_key(&mut self, user: UserId) {
@@ -761,10 +793,9 @@ impl Backend {
                     }
                     Some(seen) = seen_rx.recv() => {
                         let mut c = core_task.lock();
-                        if let Some(uid) = UserId::from_hex(&seen.user_id_hex) {
-                            c.addr_book.insert(uid, SocketAddr::new(seen.addr.ip(), seen.tcp_port));
+                        if c.settings.discovery && seen.tcp_port != 0 && UserId::from_hex(&seen.user_id_hex).is_some(){
+                            c.discovered.insert(seen.user_id_hex.clone(), seen);
                         }
-                        c.discovered.insert(seen.user_id_hex.clone(), seen);
                         c.repaint();
                     }
                     Some(cmd) = cmd_fwd_rx.recv() => {
@@ -1039,19 +1070,7 @@ fn periodic(core: &Arc<Mutex<Core>>) {
         refresh_profiles(&c, core);
         reconcile_chats(&c, core);
     }
-    if let Some(call) = &c.call.active {
-        let routes: Vec<_> = call
-            .participants
-            .iter()
-            .filter(|p| p.profile.user_id != c.identity.user_id())
-            .map(|p| (p.profile.user_id, p.udp_port))
-            .collect();
-        for (peer, port) in routes {
-            if c.node.is_connected(peer) {
-                add_voice_peer(&mut c, peer, port);
-            }
-        }
-    }
+    voice::ensure_voice_routes(&mut c);
     desktop::tick(&mut c);
     clipboard::expire(&mut c);
     screen_session::periodic(&mut c);
@@ -1094,29 +1113,39 @@ fn periodic(core: &Arc<Mutex<Core>>) {
             targets.insert(v.host, v.host_addr.clone());
         }
     }
-    for (uid, addr) in c.addr_book.iter() {
-        if !c.node.is_connected(*uid) {
-            targets.entry(*uid).or_insert_with(|| addr.to_string());
-        }
-    }
-    if c.node.overlay_enabled() {
-        for uid in c
-            .friends
+    // Discovery is an address hint, never a reason to admit a stranger.
+    // Wait until media and file transfers finish before upgrading a live path.
+    let idle = c.call.active.is_none()
+        && c.screen_host.is_none()
+        && c.screen_view.is_none()
+        && c.pending_screen.is_none()
+        && c.incoming_screen.is_none()
+        && !c
+            .transfers
             .iter()
-            .map(|f| f.profile.user_id)
-            .chain(c.chats.values().map(|v| v.host))
-        {
-            if uid != c.identity.user_id() && !c.host.is_blocked(uid) && !c.node.is_connected(uid) {
-                if let Some(code) = c.settings.contact_keys.get(&uid.to_hex()) {
-                    targets.entry(uid).or_insert_with(|| code.clone());
-                }
-            }
+            .any(|t| t.error.is_none() && t.progress < 1.);
+    for uid in c
+        .friends
+        .iter()
+        .map(|f| f.profile.user_id)
+        .chain(c.chats.values().map(|v| v.host))
+    {
+        if uid == c.identity.user_id() {
+            continue;
+        }
+        let active = c.node.route(uid);
+        let upgrade = idle
+            && !c.settings.relay_only
+            && active.as_ref().is_some_and(|p| p.media.is_some())
+            && c.discovered.contains_key(&uid.to_hex());
+        if active.is_none() || upgrade {
+            targets.entry(uid).or_default();
         }
     }
     let self_profile = c.self_profile();
     let storage = c.storage.clone();
     for (uid, addr) in targets {
-        if c.node.is_connected(uid) && !c.chats.values().any(|v| v.host == uid && !v.available) {
+        if c.host.is_blocked(uid) || c.node.is_dialing(uid) {
             continue;
         }
         if let Some(t) = c.last_attempt.get(&uid) {
@@ -1125,19 +1154,20 @@ fn periodic(core: &Arc<Mutex<Core>>) {
             }
         }
         c.last_attempt.insert(uid, now);
-        let direct = addr.parse::<SocketAddr>().ok().filter(|a| a.port() != 0);
-        let remote_key = network::overlay::parse_contact_code(&addr)
-            .or_else(|| {
-                c.settings
-                    .contact_keys
-                    .get(&uid.to_hex())
-                    .and_then(|code| network::overlay::parse_contact_code(code))
-            })
-            .filter(|key| crypto::user_id_from_public_key(key) == uid);
-        let direct = direct.filter(|_| {
-            !(remote_key.is_some() && c.settings.relay_only && c.node.overlay_enabled())
-        });
-        if direct.is_none() && remote_key.is_none() {
+        let mut dest = c.destination(uid);
+        if dest.key.is_none() {
+            dest.key = network::overlay::parse_contact_code(&addr)
+                .filter(|k| crypto::user_id_from_public_key(k) == uid);
+        }
+        dest.lan = dest
+            .lan
+            .or_else(|| addr.parse::<SocketAddr>().ok().filter(|a| a.port() != 0));
+        if c.settings.relay_only && dest.key.is_some() && c.node.overlay_enabled()
+            || !idle && c.node.is_connected(uid)
+        {
+            dest.lan = None;
+        }
+        if dest.lan.is_none() && dest.key.is_none() && !c.node.is_connected(uid) {
             continue;
         }
         let chats_to_refresh: Vec<ChatId> = c
@@ -1151,31 +1181,18 @@ fn periodic(core: &Arc<Mutex<Core>>) {
         let profile = self_profile.clone();
         let storage = storage.clone();
         tokio::spawn(async move {
-            if !node.is_connected(uid) {
-                let mut connected = false;
-                if let Some(sock) = direct {
-                    connected = matches!(tokio::time::timeout(std::time::Duration::from_secs(2),node.connect(sock)).await, Ok(Ok(id)) if id==uid);
-                }
-                if !connected {
-                    let Some(key) = remote_key else { return };
-                    if !matches!(node.connect_overlay(key).await,Ok(id) if id==uid) {
-                        return;
-                    }
-                }
+            if node.connect_virtual(dest).await.is_err() {
+                return;
             }
             let route = node
-                .peers
-                .lock()
-                .get(&uid)
+                .route(uid)
                 .map(|p| {
-                    if p.media.is_some() {
-                        network::overlay::contact_code(&p.public_key)
-                    } else {
-                        direct.unwrap_or(p.addr).to_string()
-                    }
+                    dest.lan
+                        .filter(|_| p.media.is_none())
+                        .map(|lan| lan.to_string())
+                        .unwrap_or_else(|| network::overlay::contact_code(&p.public_key))
                 })
                 .unwrap_or(addr);
-
             let _ = node
                 .request(
                     uid,
@@ -1318,9 +1335,14 @@ pub fn build_core(
 
     let (profile_tx, profile_rx) =
         tokio::sync::watch::channel((settings.login.clone(), settings.status.clone()));
-    if settings.discovery {
-        rt.block_on(async { discovery::start(self_id.to_hex(), tcp_port, profile_rx, seen_tx) })?;
-    }
+    let (discovery_tx, discovery_rx) = tokio::sync::watch::channel(settings.discovery);
+    rt.spawn(discovery::run(
+        self_id.to_hex(),
+        tcp_port,
+        profile_rx,
+        seen_tx,
+        discovery_rx,
+    ));
     let active = settings
         .active_tab
         .filter(|id| tabs.contains(id))
@@ -1399,6 +1421,7 @@ pub fn build_core(
         audio_ev_tx: audio_ev_tx.clone(),
         last_attempt: HashMap::new(),
         profile_tx,
+        discovery_tx,
     }));
     {
         let c = core.lock();

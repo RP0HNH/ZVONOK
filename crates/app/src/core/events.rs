@@ -73,10 +73,7 @@ pub(super) async fn handle_request(core: &Arc<Mutex<Core>>, req: IncomingRequest
     }
     let result = {
         let mut c = core.lock();
-        let addr = c.node.peers.lock().get(&peer).map(|h| h.addr);
-        if let Some(a) = addr.filter(|a| a.port() != 0) {
-            c.addr_book.entry(peer).or_insert(a);
-        }
+        // An incoming TCP socket's source port is ephemeral, not a listen port.
         process_request(&mut c, peer, env.request).map(|(body, events)| {
             dispatch_events(&mut c, events);
             c.repaint();
@@ -663,6 +660,9 @@ pub(super) fn apply_event(c: &mut Core, from: UserId, ev: Event) {
 }
 
 pub(super) fn on_disconnect(c: &mut Core, peer: UserId) {
+    if c.node.is_connected(peer) {
+        return;
+    }
     for v in c.chats.values_mut() {
         if v.host == peer {
             v.available = false;

@@ -646,7 +646,81 @@ impl ZvonokApp {
 
     pub(super) fn settings_network(&mut self, ui: &mut Ui) {
         let mut c = self.core.lock();
-        ui.label(title("Связь через интернет", 16.0));
+        ui.label(title("Виртуальная сеть ZVONOK", 17.0));
+        let mine = network::vlan::Address::from(c.identity.user_id()).to_string();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Мой адрес");
+            if ui
+                .link(&mine)
+                .on_hover_text("Скопировать короткий адрес для знакомых устройств")
+                .clicked()
+            {
+                ui.ctx().copy_text(mine);
+            }
+            if ui
+                .button("Скопировать приглашение")
+                .on_hover_text("Для первого подключения друга из любой сети")
+                .clicked()
+            {
+                ui.ctx().copy_text(network::vlan::invitation(
+                    &c.identity.public_key().to_bytes(),
+                ));
+                if !c.settings.internet {
+                    c.settings.internet = true;
+                    self.cmd(Cmd::EnableInternet);
+                }
+                c.toast("Приглашение скопировано", ToastKind::Info);
+            }
+        });
+        ui.weak("Первое подключение по приглашению. Дальше ZVONOK находит друзей автоматически.");
+        let mut members: Vec<_> = c
+            .friends
+            .iter()
+            .map(|f| (f.profile.user_id, f.profile.login.clone()))
+            .collect();
+        for id in c.node.connected() {
+            if !members.iter().any(|(user, _)| *user == id) && !c.host.is_blocked(id) {
+                members.push((id, c.host.login_of(id)));
+            }
+        }
+        members.sort_by(|a, b| a.1.cmp(&b.1));
+        if !members.is_empty() {
+            ui.separator();
+            egui::Grid::new("virtual-peers")
+                .num_columns(3)
+                .spacing([12., 6.])
+                .show(ui, |ui| {
+                    for (id, login) in members {
+                        ui.add_sized([108., 22.], egui::Label::new(&login).truncate())
+                            .on_hover_text(login);
+                        let addr = network::vlan::Address::from(id).to_string();
+                        if ui
+                            .link(&addr)
+                            .on_hover_text("Скопировать виртуальный адрес")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(addr);
+                        }
+                        if let Some(route) = c.node.route(id) {
+                            let rtt = c.rtt.get(&id).map_or_else(
+                                || "Ожидание замера".to_owned(),
+                                |r| format!("RTT {r:.0} мс"),
+                            );
+                            ui.colored_label(accent(ui), route.route_name())
+                                .on_hover_text(rtt);
+                        } else if c.node.is_dialing(id) {
+                            ui.weak("Поиск…");
+                        } else {
+                            ui.weak("Не в сети");
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+        ui.separator();
+        ui.label(title("Маршрут", 16.0));
+        ui.weak("Автоматически   LAN → P2P → ретранслятор");
+        ui.checkbox(&mut c.settings.discovery, "Автообнаружение в LAN");
         if ui
             .checkbox(&mut c.settings.internet, "Подключение между сетями")
             .changed()
@@ -674,14 +748,7 @@ impl ZvonokApp {
             }
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(2));
-            if ui.button("Скопировать мой код для друга").clicked() {
-                ui.ctx().copy_text(network::overlay::contact_code(
-                    &c.identity.public_key().to_bytes(),
-                ));
-                c.toast("Код друга скопирован", ToastKind::Info);
-            }
         }
-        ui.weak("В разных сетях используйте код zv1. ZVONOK выбирает прямой маршрут или ретранслятор автоматически.");
         ui.checkbox(&mut c.settings.relay_only, "Только ретранслятор")
             .on_hover_text(
                 "Для сетей с недоступным прямым UDP. Перезапустите ZVONOK после изменения.",
@@ -690,12 +757,6 @@ impl ZvonokApp {
             ui.add(egui::TextEdit::singleline(&mut c.settings.relay_url).hint_text("https://relay.example.org"));
             ui.weak("Оставьте поле пустым для автоматического выбора публичного узла iroh. Изменения вступят в силу после перезапуска.");
         });
-        let peers = c.node.peers.lock();
-        for (id, p) in peers.iter() {
-            let route = p.media.as_ref().map_or("LAN", |media| media.route_name());
-            ui.label(format!("{} · {route}", c.host.login_of(*id)));
-        }
-        drop(peers);
         ui.collapsing("Дополнительно (порты вручную)", |ui| {
             ui.label(format!("Сейчас используются TCP {} и UDP {}.",c.actual_tcp_port, c.actual_voice_port));
             ui.weak(
@@ -719,25 +780,11 @@ impl ZvonokApp {
                 c.settings.voice_port = udp as u16;
             }
         });
-        ui.checkbox(&mut c.settings.discovery, "Автообнаружение в LAN");
         ui.add(
             egui::Slider::new(&mut c.settings.file_rate_kbps, 0..=100_000)
                 .text("Ограничение файлов, Кбит/с (0 — без ограничения)"),
         );
         ui.separator();
-        ui.strong("Диагностика");
-        let connected = c.node.connected();
-        if connected.is_empty() {
-            ui.weak("Нет подключённых узлов");
-        }
-        for u in connected {
-            let rtt = c
-                .rtt
-                .get(&u)
-                .map(|v| format!("{v:.1} мс"))
-                .unwrap_or_else(|| "—".into());
-            ui.label(format!("{} — RTT {rtt}", c.host.login_of(u)));
-        }
         if let Some(call) = &c.call.active {
             ui.label(format!(
                 "Голос: UDP порт {}, кодек {}, кадр {} мс",

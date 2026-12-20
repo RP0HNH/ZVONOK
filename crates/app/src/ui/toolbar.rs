@@ -213,7 +213,7 @@ impl ZvonokApp {
             )
         };
         let hint = if internet {
-            "Клик — скопировать код для друга. ПКМ — меню."
+            "Клик — скопировать приглашение в сеть ZVONOK. ПКМ — меню."
         } else {
             "Клик — скопировать адрес LAN. ПКМ — меню."
         };
@@ -266,9 +266,14 @@ impl ZvonokApp {
                     c.show_settings = true;
                     ui.close_menu();
                 }
-                if internet && ui.button("Скопировать код для друга").clicked()
+                if internet && ui.button("Скопировать приглашение").clicked()
                 {
                     self.copy_contact_code(ui);
+                    ui.close_menu();
+                }
+                if internet && ui.button("Скопировать код zv1").clicked() {
+                    let key = self.core.lock().identity.public_key().to_bytes();
+                    ui.ctx().copy_text(network::overlay::contact_code(&key));
                     ui.close_menu();
                 }
                 if ui.button("Скопировать адрес LAN").clicked() {
@@ -328,10 +333,13 @@ impl ZvonokApp {
 
     fn copy_contact_code(&self, ui: &Ui) {
         let mut c = self.core.lock();
-        ui.ctx().copy_text(network::overlay::contact_code(
+        ui.ctx().copy_text(network::vlan::invitation(
             &c.identity.public_key().to_bytes(),
         ));
-        c.toast("Код скопирован. Отправьте его другу.", ToastKind::Info);
+        c.toast(
+            "Приглашение скопировано. Отправьте его другу.",
+            ToastKind::Info,
+        );
     }
 
     /// Прямой адрес для использования внутри LAN.

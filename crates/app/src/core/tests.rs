@@ -105,6 +105,84 @@ fn message_file_and_call_signalling_over_relay() {
     chat_and_file(Some(true));
 }
 
+#[test]
+fn virtual_chat_and_file_over_direct_quic() {
+    chat_and_file(Some(false));
+}
+
+#[test]
+fn virtual_screen_over_direct_quic() {
+    screen_over_transport(Some(false));
+}
+
+#[test]
+fn virtual_invitation_prefers_lan_and_remembers_short_address() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, backend_a) = dir.peer(&rt, "Origin");
+    let (b, backend_b) = dir.peer(&rt, "Recipient");
+    let aid = a.lock().identity.user_id();
+    let bid = b.lock().identity.user_id();
+    let port = b.lock().actual_tcp_port;
+    let invitation = network::vlan::invitation(&b.lock().identity.public_key().to_bytes());
+    let short = network::vlan::Address::from(bid).to_string();
+    assert!(a.lock().resolve_virtual(&short).is_err());
+    backend_a.run();
+    backend_b.run();
+    let _relay = test_transport(&rt, &[&a, &b], true);
+    a.lock()
+        .addr_book
+        .insert(bid, ([127, 0, 0, 1], port).into());
+    a.lock()
+        .cmd_tx
+        .send(Cmd::FriendRequestAddr(invitation))
+        .unwrap();
+    wait_for(|| b.lock().friend_requests.iter().any(|r| r.user_id == aid));
+    b.lock().cmd_tx.send(Cmd::FriendAccept(aid)).unwrap();
+    wait_for(|| a.lock().friends.iter().any(|f| f.profile.user_id == bid));
+    assert_eq!(a.lock().node.route(bid).unwrap().route_name(), "LAN");
+    assert_eq!(a.lock().resolve_virtual(&short).unwrap().0, bid);
+    assert!(a.lock().destination(bid).key.is_some());
+}
+
+#[test]
+fn virtual_stale_lan_falls_back_to_relay_then_upgrades_to_lan() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, backend_a) = dir.peer(&rt, "Origin");
+    let (b, backend_b) = dir.peer(&rt, "Recipient");
+    let (other, backend_other) = dir.peer(&rt, "Unrelated");
+    let node = a.lock().node.clone();
+    let bid = b.lock().identity.user_id();
+    let port = b.lock().actual_tcp_port;
+    let mut dest = network::vlan::Destination {
+        id: bid,
+        key: Some(b.lock().identity.public_key().to_bytes()),
+        lan: Some(([127, 0, 0, 1], other.lock().actual_tcp_port).into()),
+    };
+    backend_a.run();
+    backend_b.run();
+    backend_other.run();
+    let _relay = test_transport(&rt, &[&a, &b], true);
+    assert_eq!(rt.block_on(node.connect_virtual(dest)).unwrap(), bid);
+    assert!(!node.is_connected(other.lock().identity.user_id()));
+    assert_eq!(node.route(bid).unwrap().route_name(), "Ретранслятор");
+    dest.lan = Some(([127, 0, 0, 1], port).into());
+    assert_eq!(rt.block_on(node.connect_virtual(dest)).unwrap(), bid);
+    wait_for(|| {
+        b.lock()
+            .node
+            .route(node.self_id)
+            .is_some_and(|p| p.media.is_none())
+    });
+    assert_eq!(node.route(bid).unwrap().route_name(), "LAN");
+    assert!(matches!(
+        rt.block_on(node.request(bid, Request::Ping, Duration::from_secs(3)))
+            .unwrap(),
+        ResponseBody::Pong { .. }
+    ));
+}
+
 fn chat_and_file(overlay: Option<bool>) {
     let dir = Sandbox::new();
     let rt = Runtime::new().unwrap();
@@ -118,7 +196,7 @@ fn chat_and_file(overlay: Option<bool>) {
     let send = |core: &Arc<Mutex<Core>>, cmd| core.lock().cmd_tx.send(cmd).unwrap();
     let _relay = overlay.map(|relay| test_transport(&rt, &[&a, &b], relay));
     let address = if overlay.is_some() {
-        network::overlay::contact_code(&b.lock().identity.public_key().to_bytes())
+        network::vlan::invitation(&b.lock().identity.public_key().to_bytes())
     } else {
         format!("127.0.0.1:{port}")
     };
@@ -126,6 +204,14 @@ fn chat_and_file(overlay: Option<bool>) {
     wait_for(|| b.lock().friend_requests.iter().any(|p| p.user_id == aid));
     send(&b, Cmd::FriendAccept(aid));
     wait_for(|| a.lock().friends.iter().any(|f| f.profile.user_id == bid));
+    if overlay == Some(false) {
+        wait_for(|| {
+            a.lock()
+                .node
+                .route(bid)
+                .is_some_and(|p| p.route_name() == "Прямой P2P")
+        });
+    }
     if overlay == Some(true) {
         let c = a.lock();
         assert_eq!(
@@ -136,7 +222,7 @@ fn chat_and_file(overlay: Option<bool>) {
                 .route_name(),
             "Ретранслятор"
         );
-        assert_eq!(c.settings.contact_keys.get(&bid.to_hex()), Some(&address));
+        assert!(address.ends_with(&c.settings.contact_keys[&bid.to_hex()]));
     }
     send(
         &a,
@@ -304,7 +390,7 @@ fn voice_over_transport(overlay: Option<bool>) {
     let send = |core: &Arc<Mutex<Core>>, cmd| core.lock().cmd_tx.send(cmd).unwrap();
     let _relay = overlay.map(|relay| test_transport(&rt, &[&a, &b], relay));
     let address = if overlay.is_some() {
-        network::overlay::contact_code(&b.lock().identity.public_key().to_bytes())
+        network::vlan::invitation(&b.lock().identity.public_key().to_bytes())
     } else {
         format!("127.0.0.1:{port}")
     };
@@ -313,6 +399,14 @@ fn voice_over_transport(overlay: Option<bool>) {
     wait_for(|| b.lock().friend_requests.iter().any(|p| p.user_id == aid));
     send(&b, Cmd::FriendAccept(aid));
     wait_for(|| a.lock().friends.iter().any(|f| f.profile.user_id == bid));
+    if overlay == Some(false) {
+        wait_for(|| {
+            a.lock()
+                .node
+                .route(bid)
+                .is_some_and(|p| p.route_name() == "Прямой P2P")
+        });
+    }
     if overlay == Some(true) {
         let c = a.lock();
         assert_eq!(
@@ -323,7 +417,7 @@ fn voice_over_transport(overlay: Option<bool>) {
                 .route_name(),
             "Ретранслятор"
         );
-        assert_eq!(c.settings.contact_keys.get(&bid.to_hex()), Some(&address));
+        assert!(address.ends_with(&c.settings.contact_keys[&bid.to_hex()]));
     }
     send(
         &a,
@@ -664,7 +758,7 @@ fn screen_over_transport(overlay: Option<bool>) {
     let send = |core: &Arc<Mutex<Core>>, cmd| core.lock().cmd_tx.send(cmd).unwrap();
     let _relay = overlay.map(|relay| test_transport(&rt, &[&a, &b], relay));
     let address = if overlay.is_some() {
-        network::overlay::contact_code(&b.lock().identity.public_key().to_bytes())
+        network::vlan::invitation(&b.lock().identity.public_key().to_bytes())
     } else {
         format!("127.0.0.1:{port}")
     };
@@ -672,6 +766,14 @@ fn screen_over_transport(overlay: Option<bool>) {
     wait_for(|| b.lock().friend_requests.iter().any(|p| p.user_id == aid));
     send(&b, Cmd::FriendAccept(aid));
     wait_for(|| a.lock().friends.iter().any(|f| f.profile.user_id == bid));
+    if overlay == Some(false) {
+        wait_for(|| {
+            a.lock()
+                .node
+                .route(bid)
+                .is_some_and(|p| p.route_name() == "Прямой P2P")
+        });
+    }
     if overlay == Some(true) {
         let c = a.lock();
         assert_eq!(
@@ -682,7 +784,7 @@ fn screen_over_transport(overlay: Option<bool>) {
                 .route_name(),
             "Ретранслятор"
         );
-        assert_eq!(c.settings.contact_keys.get(&bid.to_hex()), Some(&address));
+        assert!(address.ends_with(&c.settings.contact_keys[&bid.to_hex()]));
     }
 
     rt.block_on(screen_session::offer(&a, bid));
@@ -1403,7 +1505,7 @@ fn public_relay_friend_request_without_ip_or_lookup() {
     let second = b.lock().node.clone();
     let aid = first.self_id;
     let bid = second.self_id;
-    let address = network::overlay::contact_code(&b.lock().identity.public_key().to_bytes());
+    let address = network::vlan::invitation(&b.lock().identity.public_key().to_bytes());
     backend_a.run();
     backend_b.run();
     rt.block_on(async {

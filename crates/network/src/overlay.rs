@@ -248,6 +248,19 @@ impl Node {
             .bind()
             .await?;
         *self.overlay.lock() = Some(endpoint.clone());
+        // Принимающая сторона должна сразу выйти в сеть (relay), иначе друг
+        // не найдёт её адрес и упрётся в таймаут маршрута.
+        {
+            let ep = endpoint.clone();
+            tokio::spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(10), ep.online())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("межсетевой узел не вышел в сеть (relay) за 10 с");
+                }
+            });
+        }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let limit = Arc::new(tokio::sync::Semaphore::new(32));

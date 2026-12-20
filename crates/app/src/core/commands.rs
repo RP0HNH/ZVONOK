@@ -606,7 +606,18 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
     let result = if let Some(peer) = connected {
         Ok(peer)
     } else if let Some(key) = key {
-        node.connect_overlay(key).await
+        // Друг мог только что включить режим и ещё не опубликовал адрес —
+        // повторяем с паузой; при неудаче пробуем известный прямой адрес.
+        let mut r = node.connect_overlay(key).await;
+        if r.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            r = node.connect_overlay(key).await;
+        }
+        match (r, sock) {
+            (Ok(id), _) => Ok(id),
+            (Err(_), Some(sock)) => node.connect(sock).await,
+            (Err(e), None) => Err(e),
+        }
     } else if let Some(sock) = sock {
         node.connect(sock).await
     } else {

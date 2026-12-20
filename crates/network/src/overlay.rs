@@ -4,6 +4,7 @@ use crate::{node::Node, SecureChannel};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use common::UserId;
+use iroh::Watcher;
 use iroh::{
     endpoint::{presets, Connection},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
@@ -203,7 +204,7 @@ mod dns {
     }
 }
 
-fn internet_builder() -> iroh::endpoint::Builder {
+pub fn internet_builder() -> iroh::endpoint::Builder {
     let builder = Endpoint::builder(presets::N0).proxy_from_env();
     #[cfg(windows)]
     let builder = builder.dns_resolver(iroh::dns::DnsResolver::custom(
@@ -224,14 +225,34 @@ impl Node {
         }
     }
 
+    pub fn relay_connected(&self) -> bool {
+        self.overlay.lock().as_ref().is_some_and(|ep| {
+            ep.home_relay_status()
+                .get()
+                .iter()
+                .any(|r| r.is_connected())
+        })
+    }
+
     pub fn overlay_enabled(&self) -> bool {
         self.overlay.lock().is_some()
     }
 
-    pub async fn start_overlay(self: &Arc<Self>, relay: Option<&str>) -> Result<()> {
+    pub async fn start_overlay(
+        self: &Arc<Self>,
+        relay: Option<&str>,
+        relay_only: bool,
+    ) -> Result<()> {
         let builder = internet_builder();
         let builder = if let Some(value) = relay {
             builder.relay_mode(RelayMode::custom([value.parse()?]))
+        } else {
+            builder
+        };
+        // «Только ретранслятор»: без прямого UDP — весь трафик через TLS 443.
+        // Помогает там, где провайдер/файрвол режет UDP и пробивку NAT.
+        let builder = if relay_only {
+            builder.clear_ip_transports()
         } else {
             builder
         };
@@ -242,6 +263,12 @@ impl Node {
         self: &Arc<Self>,
         builder: iroh::endpoint::Builder,
     ) -> Result<()> {
+        // Startup and the first pasted code can arrive concurrently. Binding
+        // twice with one identity displaces the first relay session.
+        let _starting = self.starting.lock().await;
+        if self.overlay_enabled() {
+            return Ok(());
+        }
         let endpoint = builder
             .secret_key(SecretKey::from_bytes(&self.identity.network_signing_seed()))
             .alpns(vec![ALPN.to_vec()])
@@ -271,14 +298,18 @@ impl Node {
                     continue;
                 };
                 tokio::spawn(async move {
-                    let result = tokio::time::timeout(Duration::from_secs(8), async {
+                    let result = tokio::time::timeout(Duration::from_secs(20), async {
                         let connection = incoming.await?;
                         node.overlay_channel(connection, false).await
                     })
                     .await;
                     drop(permit);
-                    if let Ok(Ok(channel)) = result {
-                        node.serve_channel(channel, None).await;
+                    match result {
+                        Ok(Ok(channel)) => node.serve_channel(channel, None).await,
+                        Ok(Err(e)) => tracing::warn!(error=%e,"Входящее соединение прервано"),
+                        Err(_) => {
+                            tracing::warn!("Истекло время подтверждения входящего соединения")
+                        }
                     }
                 });
             }
@@ -299,30 +330,72 @@ impl Node {
             .context("Межсетевой режим недоступен")?;
         anyhow::ensure!(address.id != endpoint.id(), "подключение к самому себе");
         let remote = crypto::user_id_from_public_key(address.id.as_bytes());
-        if self
-            .peers
-            .lock()
-            .get(&remote)
-            .is_some_and(|p| p.media.is_some())
-        {
+        let lock = {
+            let mut dialing = self.dialing.lock();
+            dialing.retain(|_, entry| entry.strong_count() > 0);
+            let slot = dialing.entry(remote).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _dial = lock.lock().await;
+        let connected = || {
+            self.peers.lock().get(&remote).is_some_and(|p| {
+                !p.tx.is_closed()
+                    && p.media
+                        .as_ref()
+                        .is_some_and(|m| m.connection.close_reason().is_none())
+            })
+        };
+        if connected() {
             return Ok(remote);
         }
-        // Сначала локальный узел должен выйти в сеть (relay + публикация адреса),
-        // иначе connect не найдёт друга и упрётся в таймаут.
-        let _ = tokio::time::timeout(Duration::from_secs(6), endpoint.online()).await;
-        let channel = tokio::time::timeout(Duration::from_secs(30), async {
-            let connection = endpoint.connect(address, ALPN).await?;
-            self.overlay_channel(connection, true).await
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "друг не ответил за 30 с. Если у друга выключен «Межсетевой режим» — попросите \
-                 его включить (Настройки → Сеть) и убедиться, что он в сети. При строгом NAT обоим \
-                 нужен доступный ретранслятор (HTTPS 443) и не блокированный провайдером/антивирусом UDP"
-            )
-        })
-        .context("Не удалось получить маршрут к другу")??;
+        let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.online()).await;
+        let ep = &endpoint;
+        let dial = |addr: EndpointAddr, seconds| async move {
+            tokio::time::timeout(Duration::from_secs(seconds), async {
+                let connection = ep.connect(addr, ALPN).await.context("Маршрут QUIC")?;
+                self.overlay_channel(connection, true)
+                    .await
+                    .context("Подтверждение личности")
+            })
+            .await
+            .context("Истекло время подключения")?
+        };
+        let channel = match dial(address.clone(), 12).await {
+            Ok(ch) => ch,
+            Err(first) => {
+                tracing::warn!(error=%format!("{first:#}"),"Повтор подключения через межсетевой транспорт");
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                if connected() {
+                    return Ok(remote);
+                }
+                // If publication of the peer address is delayed, peers on the
+                // same home relay can connect using just the verified key.
+                // Keep discovery enabled for friends using a different relay.
+                let mut retry = address;
+                if retry.relay_urls().next().is_none() {
+                    for relay in endpoint.home_relay_status().get() {
+                        if relay.is_connected() {
+                            retry = retry.with_relay_url(relay.url().clone());
+                        }
+                    }
+                }
+                match dial(retry, 18).await {
+                    Ok(ch) => ch,
+                    Err(_) if connected() => return Ok(remote),
+                    Err(e) => {
+                        tracing::warn!(error=%format!("{e:#}"),"Не удалось подключиться по коду");
+                        if !self.relay_connected() {
+                            anyhow::bail!("Нет связи с ретранслятором. Проверьте интернет и доступ ZVONOK к HTTPS в настройках сети.");
+                        }
+                        anyhow::bail!("Ретранслятор доступен, но друг не ответил. На втором ПК проверьте, что ZVONOK запущен, а в «Настройки → Сеть» есть связь с ретранслятором.");
+                    }
+                }
+            }
+        };
         let (ready, rx) = tokio::sync::oneshot::channel();
         let node = self.clone();
         tokio::spawn(async move { node.serve_channel(channel, Some(ready)).await });
@@ -386,10 +459,15 @@ mod tests {
             });
             let builder = internet_builder();
             let mode = std::env::var("ZVONOK_TEST_TRANSPORT").unwrap_or_default();
-            let builder = if mode == "single-relay" {
-                builder.clear_ip_transports().relay_mode(RelayMode::Custom(
-                    iroh::defaults::prod::default_na_east_relay().into(),
-                ))
+            let builder = if matches!(mode.as_str(), "single-relay" | "split-relay") {
+                let relay = if mode == "split-relay" && name == "recipient" {
+                    iroh::defaults::prod::default_eu_relay()
+                } else {
+                    iroh::defaults::prod::default_na_east_relay()
+                };
+                builder
+                    .clear_ip_transports()
+                    .relay_mode(RelayMode::Custom(relay.into()))
             } else {
                 builder
             };
@@ -423,7 +501,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .route_name();
-        if std::env::var("ZVONOK_TEST_TRANSPORT").as_deref() == Ok("single-relay") {
+        if matches!(
+            std::env::var("ZVONOK_TEST_TRANSPORT").as_deref(),
+            Ok("single-relay" | "split-relay")
+        ) {
             assert_eq!(route, "Ретранслятор");
         }
         println!("Маршрут: {route}");

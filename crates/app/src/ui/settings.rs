@@ -646,27 +646,49 @@ impl ZvonokApp {
 
     pub(super) fn settings_network(&mut self, ui: &mut Ui) {
         let mut c = self.core.lock();
-        ui.label(format!(
-            "Порты подбираются автоматически: TCP {} (команды), UDP {} (голос).",
-            c.actual_tcp_port, c.actual_voice_port
-        ));
-        ui.weak(
-            "Для разных сетей отправьте другу код из профиля. Соединение выбирается автоматически.",
-        );
-        if ui.button("Скопировать мой код для друга").clicked() {
-            ui.ctx().copy_text(network::overlay::contact_code(
-                &c.identity.public_key().to_bytes(),
-            ));
+        ui.label(title("Связь через интернет", 16.0));
+        if ui
+            .checkbox(&mut c.settings.internet, "Подключение между сетями")
+            .changed()
+            && c.settings.internet
+        {
+            self.cmd(Cmd::EnableInternet);
         }
-        ui.checkbox(&mut c.settings.internet, "Подключение между сетями")
-            .on_hover_text("Вступает в силу после перезапуска.");
-        ui.weak(
-            "При включении режима ZVONOK сам добавит правило брандмауэра Windows и \
-             исключение Defender (один запрос UAC), чтобы соединение не блокировалось.",
-        );
-        ui.collapsing("Свой ретранслятор", |ui| {
+        let online = c.node.relay_connected();
+        if !c.settings.internet {
+            ui.weak(if c.node.overlay_enabled() {
+                "Режим LAN включится после перезапуска."
+            } else {
+                "Только локальная сеть."
+            });
+        } else {
+            if online {
+                ui.colored_label(accent(ui), "Ретранслятор подключён");
+            } else {
+                ui.colored_label(ui.visuals().warn_fg_color, "Нет связи с ретранслятором");
+                if c.node.overlay_enabled() {
+                    ui.weak("Повторяем подключение автоматически. Проверьте доступ к интернету и HTTPS.");
+                } else if ui.button("Повторить подключение").clicked() {
+                    self.cmd(Cmd::EnableInternet);
+                }
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(2));
+            if ui.button("Скопировать мой код для друга").clicked() {
+                ui.ctx().copy_text(network::overlay::contact_code(
+                    &c.identity.public_key().to_bytes(),
+                ));
+                c.toast("Код друга скопирован", ToastKind::Info);
+            }
+        }
+        ui.weak("В разных сетях используйте код zv1. ZVONOK выбирает прямой маршрут или ретранслятор автоматически.");
+        ui.checkbox(&mut c.settings.relay_only, "Только ретранслятор")
+            .on_hover_text(
+                "Для сетей с недоступным прямым UDP. Перезапустите ZVONOK после изменения.",
+            );
+        ui.collapsing("Свой ретранслятор (необязательно)", |ui| {
             ui.add(egui::TextEdit::singleline(&mut c.settings.relay_url).hint_text("https://relay.example.org"));
-            ui.weak("Пустое поле использует публичные узлы iroh. Изменения вступают в силу после перезапуска.");
+            ui.weak("Оставьте поле пустым для автоматического выбора публичного узла iroh. Изменения вступят в силу после перезапуска.");
         });
         let peers = c.node.peers.lock();
         for (id, p) in peers.iter() {
@@ -675,6 +697,7 @@ impl ZvonokApp {
         }
         drop(peers);
         ui.collapsing("Дополнительно (порты вручную)", |ui| {
+            ui.label(format!("Сейчас используются TCP {} и UDP {}.",c.actual_tcp_port, c.actual_voice_port));
             ui.weak(
                 "Предпочитаемые порты для правил брандмауэра и двух копий на одном ПК. \
                  Если порт занят, берётся следующий свободный. Изменения применяются после перезапуска.",

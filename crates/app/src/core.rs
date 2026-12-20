@@ -114,6 +114,7 @@ pub struct Settings {
     pub discovery: bool,
     pub internet: bool,
     pub relay_url: String,
+    pub relay_only: bool,
     pub contact_keys: HashMap<String, String>,
     pub file_rate_kbps: u32,
     pub panel_side: String,
@@ -169,6 +170,7 @@ impl Default for Settings {
             discovery: true,
             internet: true,
             relay_url: String::new(),
+            relay_only: false,
             contact_keys: HashMap::new(),
             file_rate_kbps: 0,
             panel_side: "left".into(),
@@ -352,6 +354,7 @@ pub struct SessionReg {
 
 pub enum Cmd {
     Connect(String),
+    EnableInternet,
     CreateChat {
         name: String,
         invitees: Vec<UserId>,
@@ -765,7 +768,7 @@ impl Backend {
                         c.repaint();
                     }
                     Some(cmd) = cmd_fwd_rx.recv() => {
-                        if matches!(cmd,Cmd::Connect(_)|Cmd::FriendRequestAddr(_)|Cmd::AcceptInvite{..}|Cmd::DeclineInvite{..}|Cmd::RestartAudio|Cmd::AttachFile{..}|Cmd::DownloadFile{..}|Cmd::Preview{..}|Cmd::StopRecord{..}|Cmd::StartCall(_)|Cmd::SwitchCall(_)|Cmd::DesktopPassword(..)|Cmd::DesktopConnect(..)|Cmd::DesktopDecide(..)|Cmd::AskControl|Cmd::StartScreenCall|Cmd::AcceptScreen|Cmd::DeclineScreen|Cmd::StopScreen){
+                        if matches!(cmd,Cmd::EnableInternet|Cmd::Connect(_)|Cmd::FriendRequestAddr(_)|Cmd::AcceptInvite{..}|Cmd::DeclineInvite{..}|Cmd::RestartAudio|Cmd::AttachFile{..}|Cmd::DownloadFile{..}|Cmd::Preview{..}|Cmd::StopRecord{..}|Cmd::StartCall(_)|Cmd::SwitchCall(_)|Cmd::DesktopPassword(..)|Cmd::DesktopConnect(..)|Cmd::DesktopDecide(..)|Cmd::AskControl|Cmd::StartScreenCall|Cmd::AcceptScreen|Cmd::DeclineScreen|Cmd::StopScreen){
                             let shared=core_task.clone();
                             tokio::spawn(async move{handle_cmd(&shared,cmd).await; shared.lock().sync_timer();});
                         }else{handle_cmd(&core_task,cmd).await; core_task.lock().sync_timer();}
@@ -1131,6 +1134,9 @@ fn periodic(core: &Arc<Mutex<Core>>) {
                     .and_then(|code| network::overlay::parse_contact_code(code))
             })
             .filter(|key| crypto::user_id_from_public_key(key) == uid);
+        let direct = direct.filter(|_| {
+            !(remote_key.is_some() && c.settings.relay_only && c.node.overlay_enabled())
+        });
         if direct.is_none() && remote_key.is_none() {
             continue;
         }

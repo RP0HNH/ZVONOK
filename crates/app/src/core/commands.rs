@@ -43,6 +43,9 @@ fn manage_chat(core: &Arc<Mutex<Core>>, cid: ChatId, req: Request) {
 
 pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
     match cmd {
+        Cmd::EnableInternet => {
+            enable_internet(core).await;
+        }
         Cmd::Connect(ref addr) | Cmd::FriendRequestAddr(ref addr) => {
             connect(core, addr, matches!(cmd, Cmd::FriendRequestAddr(_))).await
         }
@@ -537,6 +540,37 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
     }
 }
 
+async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
+    let (node, relay, relay_only) = {
+        let c = core.lock();
+        (
+            c.node.clone(),
+            c.settings.relay_url.trim().to_owned(),
+            c.settings.relay_only,
+        )
+    };
+    let result = node
+        .start_overlay((!relay.is_empty()).then_some(relay.as_str()), relay_only)
+        .await;
+    let mut c = core.lock();
+    if let Err(e) = result {
+        c.toast(
+            format!(
+                "Не запустилось подключение между сетями. Проверьте настройки ретранслятора. {e}"
+            ),
+            ToastKind::Error,
+        );
+        return false;
+    }
+    if !c.settings.internet {
+        c.settings.internet = true;
+        c.save_settings();
+        c.toast("Подключение между сетями включено", ToastKind::Info);
+    }
+    c.repaint();
+    true
+}
+
 async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
     let addr = addr.trim();
     let code = network::overlay::parse_contact_code(addr);
@@ -544,7 +578,7 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
         .as_ref()
         .map(crypto::user_id_from_public_key)
         .or_else(|| UserId::from_hex(addr));
-    let (node, profile, sock, key) = {
+    let (node, profile, sock, key, relay_only) = {
         let c = core.lock();
         let sock = if let Some(id) = known {
             c.addr_book.get(&id).copied()
@@ -559,32 +593,25 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                 .and_then(|id| c.settings.contact_keys.get(&id.to_hex()))
                 .and_then(|code| network::overlay::parse_contact_code(code))
         });
-        (c.node.clone(), c.self_profile(), sock, key)
+        (
+            c.node.clone(),
+            c.self_profile(),
+            sock,
+            key,
+            c.settings.relay_only,
+        )
     };
-    // Подключение по коду друга требует межсетевого режима. Если он выключен,
-    // включаем сами и сообщаем — иначе маршрут до друга вне LAN не строится.
-    if key.is_some() && !node.overlay_enabled() {
-        let relay = core.lock().settings.relay_url.trim().to_owned();
-        match node
-            .start_overlay((!relay.is_empty()).then_some(relay.as_str()))
-            .await
-        {
-            Ok(()) => {
-                let mut c = core.lock();
-                c.settings.internet = true;
-                c.save_settings();
-                c.toast("Межсетевой режим включён автоматически", ToastKind::Info);
-                c.repaint();
-                drop(c);
-                crate::firewall::spawn_allow(core.clone());
-            }
-            Err(e) => {
-                core.lock().toast(
-                    format!("Не запустился межсетевой режим: {e:#}"),
-                    ToastKind::Error,
-                );
-            }
-        }
+    if known == Some(node.self_id) {
+        core.lock()
+            .toast("Это ваш код. Вставьте код друга.", ToastKind::Error);
+        return;
+    }
+    if key.is_some() && !node.overlay_enabled() && !enable_internet(core).await {
+        return;
+    }
+    if key.is_some() && known.is_some_and(|id| !node.is_connected(id)) {
+        core.lock()
+            .toast("Ищем друга через интернет…", ToastKind::Info);
     }
     let connected = known.filter(|u| node.is_connected(*u)).or_else(|| {
         sock.and_then(|address| {
@@ -606,17 +633,19 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
     let result = if let Some(peer) = connected {
         Ok(peer)
     } else if let Some(key) = key {
-        // Друг мог только что включить режим и ещё не опубликовал адрес —
-        // повторяем с паузой; при неудаче пробуем известный прямой адрес.
-        let mut r = node.connect_overlay(key).await;
-        if r.is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-            r = node.connect_overlay(key).await;
-        }
-        match (r, sock) {
-            (Ok(id), _) => Ok(id),
-            (Err(_), Some(sock)) => node.connect(sock).await,
-            (Err(e), None) => Err(e),
+        match node.connect_overlay(key).await {
+            Ok(id) => Ok(id),
+            Err(error) => {
+                // A stale local IP must not hide a WAN error or receive a request.
+                if let Some(sock) = sock.filter(|_| !relay_only) {
+                    match node.connect(sock).await {
+                        Ok(id) if Some(id) == known => Ok(id),
+                        _ => Err(error),
+                    }
+                } else {
+                    Err(error)
+                }
+            }
         }
     } else if let Some(sock) = sock {
         node.connect(sock).await
@@ -630,18 +659,31 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
             core.lock().toast("ID узла не совпадает", ToastKind::Error)
         }
         Ok(peer) => {
-            let hello = node
-                .request(
-                    peer,
-                    Request::Hello {
-                        protocol_version: common::PROTOCOL_VERSION,
-                        app_version: common::APP_VERSION.into(),
-                        profile,
-                    },
-                    std::time::Duration::from_secs(5),
-                )
-                .await;
+            let request = |message: Request| {
+                let node = node.clone();
+                async move {
+                    let timeout = std::time::Duration::from_secs(8);
+                    let result = node.request(peer, message.clone(), timeout).await;
+                    if result.is_err() && !node.is_connected(peer) {
+                        // Only retry idempotent Hello and invitation after a dropped channel.
+                        if let Some(key) = key {
+                            anyhow::ensure!(
+                                node.connect_overlay(key).await? == peer,
+                                "ID узла не совпадает"
+                            );
+                            return node.request(peer, message, timeout).await;
+                        }
+                    }
+                    result
+                }
+            };
             let result = async {
+                let hello = request(Request::Hello {
+                    protocol_version: common::PROTOCOL_VERSION,
+                    app_version: common::APP_VERSION.into(),
+                    profile,
+                })
+                .await;
                 let ResponseBody::Hello {
                     profile,
                     protocol_version,
@@ -671,13 +713,12 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                     c.self_profile()
                 };
                 if add {
-                    node.request(
-                        peer,
-                        Request::FriendRequest { profile: me },
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await?;
-                    Ok::<_, anyhow::Error>("Запрос дружбы отправлен".to_string())
+                    let ack = request(Request::FriendRequest { profile: me }).await?;
+                    anyhow::ensure!(
+                        matches!(ack, ResponseBody::Accepted),
+                        "Друг не подтвердил получение запроса"
+                    );
+                    Ok::<_, anyhow::Error>("Запрос дружбы доставлен".to_string())
                 } else {
                     Ok(format!("Подключено: {}", profile.login))
                 }

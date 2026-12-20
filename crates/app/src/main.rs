@@ -11,7 +11,6 @@
 
 mod core;
 mod datadir;
-mod firewall;
 mod md;
 mod media;
 mod recorder;
@@ -247,19 +246,20 @@ fn run() -> Result<()> {
     }
     let cmd_tx = core.lock().cmd_tx.clone();
     backend.run();
-    let (node, internet, relay) = {
+    let (node, internet, relay, relay_only) = {
         let c = core.lock();
         (
             c.node.clone(),
             c.settings.internet,
             c.settings.relay_url.trim().to_owned(),
+            c.settings.relay_only,
         )
     };
     if internet {
         let core = core.clone();
         rt.spawn(async move {
             if let Err(e) = node
-                .start_overlay((!relay.is_empty()).then_some(relay.as_str()))
+                .start_overlay((!relay.is_empty()).then_some(relay.as_str()), relay_only)
                 .await
             {
                 tracing::warn!(error=%e,"межсетевой транспорт не запустился");
@@ -268,7 +268,6 @@ fn run() -> Result<()> {
                     core::ToastKind::Error,
                 );
             } else {
-                firewall::spawn_allow(core.clone());
                 core.lock().repaint();
             }
         });

@@ -1,0 +1,413 @@
+//! QUIC across subnets. QUIC streams carry the existing Noise command channel.
+//! Datagram bridges terminate on loopback and forward only the two media lanes.
+use crate::{node::Node, SecureChannel};
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use common::UserId;
+use iroh::{
+    endpoint::{presets, Connection},
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
+};
+use parking_lot::Mutex;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{
+    atomic::{AtomicU16, Ordering},
+    Arc,
+};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+
+const ALPN: &[u8] = b"zvonok/1";
+const CODE_PREFIX: &str = "zv1-";
+const MAX_MEDIA_BYTES: usize = 1160;
+
+pub fn contact_code(key: &[u8; 32]) -> String {
+    format!("{CODE_PREFIX}{}", UserId(*key).to_hex())
+}
+
+pub fn parse_contact_code(code: &str) -> Option<[u8; 32]> {
+    let key = UserId::from_hex(code.strip_prefix(CODE_PREFIX)?)?.0;
+    EndpointId::from_bytes(&key).ok()?;
+    Some(key)
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum MediaLane {
+    Voice = 0,
+    Screen = 1,
+}
+
+struct Lane {
+    socket: Arc<UdpSocket>,
+    port: AtomicU16,
+}
+
+pub struct MediaBridge {
+    connection: Connection,
+    lanes: Mutex<[Option<Arc<Lane>>; 2]>,
+}
+
+impl MediaBridge {
+    fn new(connection: Connection) -> Arc<Self> {
+        Arc::new(Self {
+            connection,
+            lanes: Mutex::new([None, None]),
+        })
+    }
+
+    pub(crate) fn remote_key(&self) -> [u8; 32] {
+        *self.connection.remote_id().as_bytes()
+    }
+
+    pub fn route_name(&self) -> &'static str {
+        match self.connection.paths().iter().find(|p| p.is_selected()) {
+            Some(path) if path.is_relay() => "Ретранслятор",
+            Some(_) => "Прямой P2P",
+            None => "Соединение",
+        }
+    }
+
+    /// The socket stays dedicated to this authenticated peer and lane.
+    pub fn media_addr(&self, lane: MediaLane, local_port: u16) -> Result<SocketAddr> {
+        let mut lanes = self.lanes.lock();
+        if let Some(open) = &lanes[lane as usize] {
+            open.port.store(local_port, Ordering::Relaxed);
+            return Ok(open.socket.local_addr()?);
+        }
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        let socket = Arc::new(UdpSocket::from_std(socket)?);
+        let addr = socket.local_addr()?;
+        let open = Arc::new(Lane {
+            socket,
+            port: AtomicU16::new(local_port),
+        });
+        lanes[lane as usize] = Some(open.clone());
+        let connection = self.connection.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0; MAX_MEDIA_BYTES + 2];
+            buffer[0] = lane as u8;
+            loop {
+                tokio::select! {
+                    _=connection.closed()=>break,
+                    packet=open.socket.recv_from(&mut buffer[1..])=>{
+                        let Ok((len, source))=packet else {break};
+                        let port=open.port.load(Ordering::Relaxed);
+                        if !source.ip().is_loopback() || len>MAX_MEDIA_BYTES || port!=source.port() {continue;}
+                        let _=connection.send_datagram(Bytes::copy_from_slice(&buffer[..len+1]));
+                    }
+                }
+            }
+        });
+        Ok(addr)
+    }
+
+    pub fn detach(&self, lane: MediaLane) {
+        if let Some(open) = &self.lanes.lock()[lane as usize] {
+            open.port.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn start(self: &Arc<Self>) {
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            while let Ok(packet) = bridge.connection.read_datagram().await {
+                let Some((&lane, payload)) = packet.split_first() else {
+                    continue;
+                };
+                if payload.len() > MAX_MEDIA_BYTES {
+                    continue;
+                }
+                let open = bridge
+                    .lanes
+                    .lock()
+                    .get(lane as usize)
+                    .and_then(|v| v.clone());
+                let Some(open) = open else { continue };
+                let port = open.port.load(Ordering::Relaxed);
+                if port != 0 {
+                    let _ = open
+                        .socket
+                        .try_send_to(payload, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn close(&self) {
+        self.connection.close(0u32.into(), b"ZVONOK channel closed");
+    }
+}
+
+// On Windows, use the system address resolver for HTTPS and relay sockets.
+#[cfg(windows)]
+mod dns {
+    use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData, DNS_TIMEOUT};
+    use std::{
+        future::Future,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        pin::Pin,
+    };
+
+    type Query<T> = Pin<Box<dyn Future<Output = Result<BoxIter<T>, DnsError>> + Send>>;
+
+    #[derive(Debug, Default)]
+    pub(super) struct SystemResolver(DnsResolver);
+
+    fn addresses<T: Send + 'static>(
+        host: String,
+        family: impl Fn(IpAddr) -> Option<T> + Send + 'static,
+    ) -> Query<T> {
+        Box::pin(async move {
+            let entries = tokio::net::lookup_host((host.trim_end_matches('.'), 443))
+                .await
+                .map_err(|error| DnsError::from(n0_error::AnyError::from(error)))?
+                .filter_map(move |address| family(address.ip()))
+                .collect::<Vec<_>>();
+            if entries.is_empty() {
+                return Err(DnsError::from(n0_error::AnyError::from(
+                    "DNS did not return this address family",
+                )));
+            }
+            Ok(Box::new(entries.into_iter()) as BoxIter<T>)
+        })
+    }
+
+    impl Resolver for SystemResolver {
+        fn lookup_ipv4(&self, host: String) -> Query<Ipv4Addr> {
+            addresses(host, |ip| match ip {
+                IpAddr::V4(address) => Some(address),
+                _ => None,
+            })
+        }
+        fn lookup_ipv6(&self, host: String) -> Query<Ipv6Addr> {
+            addresses(host, |ip| match ip {
+                IpAddr::V6(address) => Some(address),
+                _ => None,
+            })
+        }
+        fn lookup_txt(&self, host: String) -> Query<TxtRecordData> {
+            let txt = self.0.clone();
+            Box::pin(async move {
+                let found: Vec<_> = txt.lookup_txt(host, DNS_TIMEOUT).await?.collect();
+                Ok(Box::new(found.into_iter()) as BoxIter<TxtRecordData>)
+            })
+        }
+        fn clear_cache(&self) {
+            self.0.clear_cache();
+        }
+        fn reset(&self) -> Box<dyn Resolver> {
+            Box::new(Self::default())
+        }
+    }
+}
+
+fn internet_builder() -> iroh::endpoint::Builder {
+    let builder = Endpoint::builder(presets::N0).proxy_from_env();
+    #[cfg(windows)]
+    let builder = builder.dns_resolver(iroh::dns::DnsResolver::custom(
+        dns::SystemResolver::default(),
+    ));
+    builder
+}
+
+impl Node {
+    pub fn overlay_address(&self) -> Option<EndpointAddr> {
+        self.overlay.lock().as_ref().map(Endpoint::addr)
+    }
+
+    pub async fn overlay_online(&self) {
+        let endpoint = self.overlay.lock().clone();
+        if let Some(endpoint) = endpoint {
+            endpoint.online().await;
+        }
+    }
+
+    pub fn overlay_enabled(&self) -> bool {
+        self.overlay.lock().is_some()
+    }
+
+    pub async fn start_overlay(self: &Arc<Self>, relay: Option<&str>) -> Result<()> {
+        let builder = internet_builder();
+        let builder = if let Some(value) = relay {
+            builder.relay_mode(RelayMode::custom([value.parse()?]))
+        } else {
+            builder
+        };
+        self.start_overlay_with(builder).await
+    }
+
+    pub async fn start_overlay_with(
+        self: &Arc<Self>,
+        builder: iroh::endpoint::Builder,
+    ) -> Result<()> {
+        let endpoint = builder
+            .secret_key(SecretKey::from_bytes(&self.identity.network_signing_seed()))
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+        *self.overlay.lock() = Some(endpoint.clone());
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let limit = Arc::new(tokio::sync::Semaphore::new(32));
+            while let Some(incoming) = endpoint.accept().await {
+                let Some(node) = weak.upgrade() else { break };
+                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(Duration::from_secs(8), async {
+                        let connection = incoming.await?;
+                        node.overlay_channel(connection, false).await
+                    })
+                    .await;
+                    drop(permit);
+                    if let Ok(Ok(channel)) = result {
+                        node.serve_channel(channel, None).await;
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn connect_overlay(self: &Arc<Self>, public_key: [u8; 32]) -> Result<UserId> {
+        let id = EndpointId::from_bytes(&public_key)?;
+        self.connect_overlay_addr(EndpointAddr::new(id)).await
+    }
+
+    pub async fn connect_overlay_addr(self: &Arc<Self>, address: EndpointAddr) -> Result<UserId> {
+        let endpoint = self
+            .overlay
+            .lock()
+            .clone()
+            .context("Межсетевой режим недоступен")?;
+        anyhow::ensure!(address.id != endpoint.id(), "подключение к самому себе");
+        let remote = crypto::user_id_from_public_key(address.id.as_bytes());
+        if self
+            .peers
+            .lock()
+            .get(&remote)
+            .is_some_and(|p| p.media.is_some())
+        {
+            return Ok(remote);
+        }
+        let channel = tokio::time::timeout(Duration::from_secs(14), async {
+            let connection = endpoint.connect(address, ALPN).await?;
+            self.overlay_channel(connection, true).await
+        })
+        .await
+        .context("Не удалось получить маршрут к другу")??;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let node = self.clone();
+        tokio::spawn(async move { node.serve_channel(channel, Some(ready)).await });
+        rx.await?;
+        Ok(remote)
+    }
+
+    async fn overlay_channel(
+        &self,
+        connection: Connection,
+        initiator: bool,
+    ) -> Result<SecureChannel> {
+        let (write, read) = if initiator {
+            connection.open_bi().await?
+        } else {
+            connection.accept_bi().await?
+        };
+        SecureChannel::handshake(
+            read,
+            write,
+            &self.identity,
+            initiator,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Some(MediaBridge::new(connection)),
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{Request, ResponseBody};
+    use tokio::sync::mpsc;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "Requires reachability of the public relay and address lookup service"]
+    async fn public_relay_by_contact_code() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_env("ZVONOK_TEST_LOG")
+                    .unwrap_or_else(|_| "warn".into()),
+            )
+            .try_init();
+        let path = std::env::temp_dir().join(format!("zvonok-public-{}", rand::random::<u64>()));
+        let mut nodes = Vec::new();
+        for name in ["origin", "recipient"] {
+            let identity = Arc::new(crate::Identity::load_or_create(&path.join(name)).unwrap());
+            let (requests, mut requests_rx) = mpsc::channel::<crate::node::IncomingRequest>(8);
+            let (events, _) = mpsc::channel(8);
+            let (disconnects, _) = mpsc::channel(8);
+            let node = Node::new(identity, events, requests, disconnects);
+            tokio::spawn(async move {
+                while let Some(req) = requests_rx.recv().await {
+                    if matches!(req.envelope.request, Request::Ping) {
+                        let _ = req.reply.send(Ok(ResponseBody::Pong {
+                            host_time_utc_ms: 0,
+                        }));
+                    }
+                }
+            });
+            let builder = internet_builder();
+            let mode = std::env::var("ZVONOK_TEST_TRANSPORT").unwrap_or_default();
+            let builder = if mode == "single-relay" {
+                builder.clear_ip_transports().relay_mode(RelayMode::Custom(
+                    iroh::defaults::prod::default_na_east_relay().into(),
+                ))
+            } else {
+                builder
+            };
+            node.start_overlay_with(builder).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(18), node.overlay_online())
+                .await
+                .unwrap();
+            nodes.push(node);
+        }
+        let [a, b] = nodes.as_slice() else {
+            unreachable!()
+        };
+        let key = b.identity.public_key().to_bytes();
+        let code = contact_code(&key);
+        let mut result = Err(anyhow::anyhow!("Публикация адреса ещё не завершена"));
+        for _ in 0..3 {
+            result = a.connect_overlay(parse_contact_code(&code).unwrap()).await;
+            if result.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(result.unwrap(), b.self_id);
+        let result = a
+            .request(b.self_id, Request::Ping, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(result, ResponseBody::Pong { .. }));
+        let route = a.peers.lock()[&b.self_id]
+            .media
+            .as_ref()
+            .unwrap()
+            .route_name();
+        if std::env::var("ZVONOK_TEST_TRANSPORT").as_deref() == Ok("single-relay") {
+            assert_eq!(route, "Ретранслятор");
+        }
+        println!("Маршрут: {route}");
+        for node in nodes {
+            let endpoint = node.overlay.lock().take().unwrap();
+            endpoint.close().await;
+        }
+        let _ = std::fs::remove_dir_all(path);
+    }
+}

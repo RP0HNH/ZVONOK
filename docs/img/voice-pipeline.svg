@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 330" font-family="Segoe UI, system-ui, sans-serif">
+  <title>Голосовой тракт ZVONOK: проектный бюджет задержки по этапам (цели, не измерения)</title>
+  <text x="20" y="30" font-size="19" font-weight="600" fill="#6e7681">Голосовой тракт: проектный бюджет задержки</text>
+  <text x="20" y="52" font-size="13" fill="#8b949e">Цели проектирования, а не измерения на стенде. Джиттер-буфер адаптивный: 20–80 мс.</text>
+
+  <!-- gridlines -->
+  <g stroke="#8b949e" stroke-opacity="0.25" stroke-width="1">
+    <line x1="250" y1="70" x2="250" y2="290"/>
+    <line x1="430" y1="70" x2="430" y2="290"/>
+    <line x1="610" y1="70" x2="610" y2="290"/>
+    <line x1="790" y1="70" x2="790" y2="290"/>
+  </g>
+  <g font-size="12" fill="#8b949e" text-anchor="middle">
+    <text x="250" y="308">0 мс</text>
+    <text x="430" y="308">20</text>
+    <text x="610" y="308">40</text>
+    <text x="790" y="308">60</text>
+    <text x="880" y="308">80</text>
+  </g>
+
+  <!-- bars: scale 9 px per ms, x0=250 -->
+  <g font-size="14" fill="#6e7681">
+    <text x="20" y="92">Захват WASAPI</text>
+    <text x="20" y="132">DSP: гейт / RNNoise</text>
+    <text x="20" y="172">Opus (5/10 мс)</text>
+    <text x="20" y="212">Сеть LAN (UDP)</text>
+    <text x="20" y="252">Джиттер-буфер</text>
+    <text x="20" y="292">Вывод WASAPI</text>
+  </g>
+  <g>
+    <rect x="250" y="78" width="90" height="20" rx="4" fill="#2563eb"/>
+    <rect x="250" y="118" width="90" height="20" rx="4" fill="#2563eb"/>
+    <rect x="250" y="158" width="90" height="20" rx="4" fill="#2563eb"/>
+    <rect x="250" y="198" width="45" height="20" rx="4" fill="#2563eb"/>
+    <rect x="430" y="238" width="540" height="20" rx="4" fill="#b45309" fill-opacity="0.35"/>
+    <rect x="430" y="238" width="180" height="20" rx="4" fill="#b45309"/>
+    <rect x="250" y="278" width="90" height="20" rx="4" fill="#2563eb"/>
+  </g>
+  <g font-size="13" fill="#6e7681">
+    <text x="350" y="93">10 мс</text>
+    <text x="350" y="133">≤10 мс</text>
+    <text x="350" y="173">10 мс</text>
+    <text x="305" y="213">1–5 мс</text>
+    <text x="620" y="253">20–80 мс (адаптивно)</text>
+    <text x="350" y="293">10 мс</text>
+  </g>
+</svg>

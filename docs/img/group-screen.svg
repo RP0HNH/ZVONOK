@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 360" font-family="Segoe UI, system-ui, sans-serif">
+  <title>Групповой показ экрана: один управляющий, остальные наблюдают</title>
+  <text x="20" y="30" font-size="19" font-weight="600" fill="#6e7681">Групповой показ: один управляет — все видят его действия</text>
+  <text x="20" y="52" font-size="13" fill="#8b949e">Один шифрованный H.264-поток (UDP) уходит каждому зрителю; ввод принимает только управляющий.</text>
+
+  <!-- host -->
+  <rect x="40" y="120" width="240" height="130" rx="10" fill="none" stroke="#2563eb" stroke-width="2"/>
+  <text x="60" y="150" font-size="15" font-weight="600" fill="#6e7681">Раздающий ПК</text>
+  <text x="60" y="175" font-size="13" fill="#8b949e">DXGI → H.264 → XChaCha20</text>
+  <text x="60" y="197" font-size="13" fill="#8b949e">SendInput только от</text>
+  <text x="60" y="217" font-size="13" fill="#8b949e">управляющего; Ctrl+Esc</text>
+  <text x="60" y="237" font-size="13" fill="#8b949e">прерывает управление</text>
+
+  <!-- viewers -->
+  <g>
+    <rect x="620" y="70" width="260" height="70" rx="10" fill="none" stroke="#b45309" stroke-width="2"/>
+    <text x="640" y="98" font-size="15" font-weight="600" fill="#6e7681">Зритель A — управляющий</text>
+    <text x="640" y="122" font-size="13" fill="#8b949e">мышь + клавиатура, общий буфер</text>
+
+    <rect x="620" y="160" width="260" height="70" rx="10" fill="none" stroke="#2563eb" stroke-width="2"/>
+    <text x="640" y="188" font-size="15" font-weight="600" fill="#6e7681">Зритель B — наблюдает</text>
+    <text x="640" y="212" font-size="13" fill="#8b949e">видит курсор и действия A</text>
+
+    <rect x="620" y="250" width="260" height="70" rx="10" fill="none" stroke="#2563eb" stroke-width="2"/>
+    <text x="640" y="278" font-size="15" font-weight="600" fill="#6e7681">Зритель C — наблюдает</text>
+    <text x="640" y="302" font-size="13" fill="#8b949e">может запросить управление</text>
+  </g>
+
+  <!-- arrows -->
+  <g stroke-width="2" fill="none">
+    <path d="M280 160 C 450 120, 470 105, 615 105" stroke="#b45309"/>
+    <path d="M280 185 C 450 185, 470 195, 615 195" stroke="#2563eb"/>
+    <path d="M280 210 C 450 250, 470 285, 615 285" stroke="#2563eb"/>
+    <path d="M615 125 C 470 150, 450 165, 285 172" stroke="#b45309" stroke-dasharray="6 5"/>
+  </g>
+  <g font-size="12" fill="#8b949e">
+    <text x="400" y="92">видео + курсор</text>
+    <text x="400" y="172">видео</text>
+    <text x="400" y="262">видео</text>
+    <text x="380" y="140">ввод (только A)</text>
+  </g>
+</svg>

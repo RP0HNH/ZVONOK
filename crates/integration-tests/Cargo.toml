@@ -1,0 +1,16 @@
+[package]
+name = "integration-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+common.workspace = true
+protocol.workspace = true
+crypto.workspace = true
+network.workspace = true
+storage.workspace = true
+messaging.workspace = true
+tokio.workspace = true
+uuid.workspace = true

@@ -1,0 +1,64 @@
+//! Строки интерфейса (русский по умолчанию). Вынесены в один модуль
+//! для последующей локализации.
+
+pub const APP_TITLE: &str = "ZVONOK";
+pub const CHATS: &str = "Чаты";
+pub const FRIENDS: &str = "Друзья";
+pub const SEARCH_TIP: &str = "Поиск (Ctrl+F)";
+pub const CREATE_CHAT: &str = "Создать чат";
+pub const OPEN_CHAT: &str = "Открыть чат";
+pub const DELETE_CHAT: &str = "Удалить чат";
+pub const PIN: &str = "Закрепить";
+pub const SETTINGS: &str = "Настройки";
+pub const LEAVE: &str = "Выйти из чата";
+pub const LIVE_CALL: &str = "Созвон активен";
+pub const IN_CALL: &str = "В разговоре";
+pub const PARTICIPANTS: &str = "Участники";
+pub const PREVIEW: &str = "Предпросмотр";
+pub const ATTACH: &str = "Прикрепить файл";
+pub const MIC: &str = "Микр.";
+pub const SOUND: &str = "Звук";
+pub const SCREEN: &str = "\u{e7f4}  Показать экран";
+pub const LEAVE_CALL: &str = "Выйти";
+pub const HOST_UNAVAILABLE: &str = "Хост недоступен";
+pub const SENDING: &str = "Отправляется";
+pub const SAVED_ON_HOST: &str = "Сохранено на хосте";
+pub const DELIVERED: &str = "Доставлено";
+pub const TRANSFER_OWNER: &str = "Передать права владельца";
+pub const KICK: &str = "Исключить из чата";
+pub const VIEW_PROFILE: &str = "Просмотреть профиль";
+pub const ADD_FRIEND: &str = "Добавить в друзья";
+pub const REMOVE_FRIEND: &str = "Удалить из друзей";
+pub const BLOCK: &str = "Заблокировать";
+pub const INVITE_TO_CHAT: &str = "Пригласить в чат";
+pub const ACCEPT: &str = "Принять";
+pub const DECLINE: &str = "Отклонить";
+pub const CANCEL: &str = "Отмена";
+pub const CONFIRM: &str = "Подтвердить";
+pub const SAVE_AS: &str = "Сохранить как";
+pub const COPY_TEXT: &str = "Копировать текст";
+pub const COPY_MD: &str = "Копировать Markdown";
+pub const EDIT: &str = "Редактировать";
+pub const DELETE: &str = "Удалить";
+pub const REPLY: &str = "Ответить";
+pub const COPY_CODE: &str = "Копировать код";
+pub const ONLINE: &str = "В сети";
+pub const OFFLINE: &str = "Недоступен";
+pub const DND: &str = "Не беспокоить";
+pub const INVISIBLE: &str = "Невидимка";
+pub const PROFILE: &str = "Профиль";
+pub const APPEARANCE: &str = "Внешний вид";
+pub const SOUND_TAB: &str = "Звук";
+pub const NETWORK: &str = "Сеть";
+pub const STORAGE_TAB: &str = "Хранилище";
+pub const COPY_ID: &str = "Копировать ID";
+pub const EXPORT_PROFILE: &str = "Экспорт профиля (защищённый)";
+pub const IMPORT_PROFILE: &str = "Импорт профиля";
+pub const MANUAL_CONNECT: &str = "Ручное подключение (IP:порт)";
+pub const EXIT_WARN_HOST: &str = "При завершении приложения эти чаты станут недоступны участникам:";
+pub const EXIT_WARN_PENDING: &str =
+    "Неподтверждённые операции останутся только в памяти и не восстановятся после перезапуска:";
+pub const SECOND_CALL: &str = "Уже идёт разговор. Завершить предыдущий и перейти?";
+pub const TRANSFER_WARN: &str =
+    "Передача меняет права управления. История хранится на хосте и в зашифрованном кэше участников.";
+pub const DELETE_CHAT_WARN: &str = "Будут удалены история, индекс поиска и вложения на хосте, а также зашифрованный кэш переписки у участников.";

@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+common = { path = "crates/common" }
+protocol = { path = "crates/protocol" }
+crypto = { path = "crates/crypto" }
+network = { path = "crates/network" }
+discovery = { path = "crates/discovery" }
+audio = { path = "crates/audio" }
+storage = { path = "crates/storage" }
+messaging = { path = "crates/messaging" }
+calls = { path = "crates/calls" }
+screen = { path = "crates/screen" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+snow = "0.9"
+rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize"] }
+opus = "0.3"
+ringbuf = "0.4"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+toml = "0.8"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+if-addrs = "0.13"
+socket2 = "0.5"
+windows-core = "0.58"
+nnnoiseless = "0.5"
+pulldown-cmark = "0.12"
+eframe = "0.29"
+egui = "0.29"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_Devices_Properties",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "implement",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

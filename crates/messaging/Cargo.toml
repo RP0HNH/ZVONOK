@@ -1,0 +1,22 @@
+[package]
+name = "messaging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+common.workspace = true
+protocol.workspace = true
+network.workspace = true
+storage.workspace = true
+tokio.workspace = true
+crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+uuid.workspace = true

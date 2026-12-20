@@ -1,0 +1,48 @@
+# --- Rust build artifacts ---
+/target/
+**/*.rs.bk
+*.pdb
+
+# --- Packaging output (релизные артефакты уходят в GitHub Releases) ---
+/dist/
+
+# --- Local portable toolchain (~115 MB CMake 3.31.6) ---
+# scripts/build.cmd и test.cmd добавляют tools\cmake-3.31.6-windows-x86_64\bin в PATH.
+# Установите CMake системно или восстановите эту папку локально перед сборкой.
+/tools/
+
+# --- Third-party reference material (не публикуется) ---
+/tailremote-main/
+
+# --- Runtime data / identity / key material (portable mode; normally in %APPDATA%) ---
+Data/
+*.enc
+key.bin
+identity.toml
+*.lock
+!Cargo.lock
+
+# --- Logs / diagnostics ---
+*.log
+*.dbg
+*.dmp
+logs/
+profile-copy.png
+
+# --- Internal docs (история ревизий/приёмки; не для публикации) ---
+/docs/РЕВИЗИЯ.md
+/docs/ПРИЁМКА.md
+/docs/СВОДКА.md
+
+# --- Screenshots with personal content (full-desktop captures) ---
+/docs/screenshots/ui-*.png
+/docs/screenshots/term-font.png
+/docs/screenshots/term-font-crop.png
+/docs/screenshots/term-settings.png
+
+# --- Editor / OS / agent noise ---
+.qwen/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

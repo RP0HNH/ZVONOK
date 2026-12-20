@@ -1,0 +1,15 @@
+[package]
+name = "screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+protocol.workspace = true
+crypto.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+crossbeam-channel.workspace = true
+anyhow.workspace = true
+rand.workspace = true
+socket2.workspace = true

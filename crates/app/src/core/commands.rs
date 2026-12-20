@@ -561,6 +561,29 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
         });
         (c.node.clone(), c.self_profile(), sock, key)
     };
+    // Подключение по коду друга требует межсетевого режима. Если он выключен,
+    // включаем сами и сообщаем — иначе маршрут до друга вне LAN не строится.
+    if key.is_some() && !node.overlay_enabled() {
+        let relay = core.lock().settings.relay_url.trim().to_owned();
+        match node
+            .start_overlay((!relay.is_empty()).then_some(relay.as_str()))
+            .await
+        {
+            Ok(()) => {
+                let mut c = core.lock();
+                c.settings.internet = true;
+                c.save_settings();
+                c.toast("Межсетевой режим включён автоматически", ToastKind::Info);
+                c.repaint();
+            }
+            Err(e) => {
+                core.lock().toast(
+                    format!("Не запустился межсетевой режим: {e:#}"),
+                    ToastKind::Error,
+                );
+            }
+        }
+    }
     let connected = known.filter(|u| node.is_connected(*u)).or_else(|| {
         sock.and_then(|address| {
             node.peers

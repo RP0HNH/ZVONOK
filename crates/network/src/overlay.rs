@@ -294,11 +294,21 @@ impl Node {
         {
             return Ok(remote);
         }
-        let channel = tokio::time::timeout(Duration::from_secs(14), async {
+        // Сначала локальный узел должен выйти в сеть (relay + публикация адреса),
+        // иначе connect не найдёт друга и упрётся в таймаут.
+        let _ = tokio::time::timeout(Duration::from_secs(6), endpoint.online()).await;
+        let channel = tokio::time::timeout(Duration::from_secs(30), async {
             let connection = endpoint.connect(address, ALPN).await?;
             self.overlay_channel(connection, true).await
         })
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "друг не ответил за 30 с. Если у друга выключен «Межсетевой режим» — попросите \
+                 его включить (Настройки → Сеть) и убедиться, что он в сети. При строгом NAT обоим \
+                 нужен доступный ретранслятор (HTTPS 443) и не блокированный провайдером/антивирусом UDP"
+            )
+        })
         .context("Не удалось получить маршрут к другу")??;
         let (ready, rx) = tokio::sync::oneshot::channel();
         let node = self.clone();

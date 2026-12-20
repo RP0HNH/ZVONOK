@@ -11,6 +11,7 @@
 
 mod core;
 mod datadir;
+mod firewall;
 mod md;
 mod media;
 mod recorder;
@@ -267,6 +268,7 @@ fn run() -> Result<()> {
                     core::ToastKind::Error,
                 );
             } else {
+                firewall::spawn_allow(core.clone());
                 core.lock().repaint();
             }
         });

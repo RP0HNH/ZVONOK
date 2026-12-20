@@ -575,6 +575,8 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                 c.save_settings();
                 c.toast("Межсетевой режим включён автоматически", ToastKind::Info);
                 c.repaint();
+                drop(c);
+                crate::firewall::spawn_allow(core.clone());
             }
             Err(e) => {
                 core.lock().toast(

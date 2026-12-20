@@ -660,6 +660,10 @@ impl ZvonokApp {
         }
         ui.checkbox(&mut c.settings.internet, "Подключение между сетями")
             .on_hover_text("Вступает в силу после перезапуска.");
+        ui.weak(
+            "При включении режима ZVONOK сам добавит правило брандмауэра Windows и \
+             исключение Defender (один запрос UAC), чтобы соединение не блокировалось.",
+        );
         ui.collapsing("Свой ретранслятор", |ui| {
             ui.add(egui::TextEdit::singleline(&mut c.settings.relay_url).hint_text("https://relay.example.org"));
             ui.weak("Пустое поле использует публичные узлы iroh. Изменения вступают в силу после перезапуска.");

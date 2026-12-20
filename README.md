@@ -80,9 +80,11 @@ ZVONOK — переносимый мессенджер для локальной
 
 <div align="center">
 
-| Чат с Markdown и голосовыми | Компактный режим |
+| Чат с Markdown и медиа | Созвон: показ экрана всем участникам |
 | --- | --- |
-| ![Чат](docs/screenshots/term-chat.png) | ![Компактный режим](docs/screenshots/narrow.png) |
+| ![Чат](docs/screenshots/term-chat.png) | ![Созвон](docs/screenshots/call-bar.png) |
+| **Просмотр экрана с управлением** | **Шумовой гейт и обработка микрофона** |
+| ![Просмотр экрана](docs/screenshots/screen-share.png) | ![Гейт](docs/screenshots/sound-gate.png) |
 
 </div>
 

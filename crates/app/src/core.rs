@@ -20,6 +20,11 @@ mod events;
 use events::{apply_event, dispatch_events, handle_request, on_disconnect, process_request};
 mod commands;
 use commands::handle_cmd;
+
+#[cfg(feature = "shots")]
+pub(crate) async fn pump_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
+    commands::handle_cmd(core, cmd).await;
+}
 pub(crate) mod clipboard;
 pub mod desktop;
 mod hotkey;

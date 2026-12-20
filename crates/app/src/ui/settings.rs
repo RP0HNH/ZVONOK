@@ -53,17 +53,21 @@ impl ZvonokApp {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical()
+                let area = egui::ScrollArea::vertical()
                     .id_salt(("settings", tab))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match tab {
-                        0 => self.settings_profile(ui),
-                        1 => self.settings_appearance(ui, ctx),
-                        2 => self.settings_sound(ui),
-                        3 => self.settings_network(ui),
-                        5 => self.remote_settings(ui),
-                        _ => self.settings_storage(ui),
-                    });
+                    .auto_shrink([false, false]);
+                // Демо-скриншоты (feature shots): показать секцию обработки
+                // микрофона без ручного скролла.
+                #[cfg(feature = "shots")]
+                let area = area.vertical_scroll_offset(560.0);
+                area.show(ui, |ui| match tab {
+                    0 => self.settings_profile(ui),
+                    1 => self.settings_appearance(ui, ctx),
+                    2 => self.settings_sound(ui),
+                    3 => self.settings_network(ui),
+                    5 => self.remote_settings(ui),
+                    _ => self.settings_storage(ui),
+                });
             });
         let mut c = self.core.lock();
         c.show_settings = open;

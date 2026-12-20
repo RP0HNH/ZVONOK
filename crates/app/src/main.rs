@@ -14,6 +14,8 @@ mod datadir;
 mod md;
 mod media;
 mod recorder;
+#[cfg(feature = "shots")]
+mod shots;
 mod strings;
 mod tray;
 mod ui;
@@ -73,6 +75,21 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    #[cfg(feature = "shots")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--scene") {
+            let scene = args.get(i + 1).cloned().unwrap_or_else(|| "welcome".into());
+            let out = args
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|j| args.get(j + 1))
+                .cloned()
+                .unwrap_or_else(|| "shot.png".into());
+            shots::run(&scene, PathBuf::from(out))?;
+            return Ok(());
+        }
+    }
     let (data_dir_arg, port, voice_port, no_discovery, portable) = parse_args();
     let exe_dir = std::env::current_exe()
         .context("не удалось определить путь EXE")?

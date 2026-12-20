@@ -8,6 +8,10 @@ license.workspace = true
 name = "zvonok"
 path = "src/main.rs"
 
+[features]
+# Демо-скриншоты UI (--scene/--out); в обычную сборку не входит.
+shots = []
+
 [dependencies]
 windows.workspace = true
 clipboard-win = "5.5"

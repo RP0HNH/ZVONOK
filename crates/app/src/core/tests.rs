@@ -1884,7 +1884,16 @@ fn reconnect_accepted_friends_after_relay_channel_closes() {
             .route(second.self_id)
             .is_some_and(|p| !old.tx.same_channel(&p.tx) && p.route_name() == "Ретранслятор")
     });
-    let health = rt.block_on(first.probe(second.self_id)).unwrap();
+    // Фоновый probe может быть в полёте (5 с для relay) — повторяем, пока не получим ответ.
+    let mut health = None;
+    for _ in 0..30 {
+        if let Some(h) = rt.block_on(first.probe(second.self_id)) {
+            health = Some(h);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let health = health.unwrap();
     assert_eq!(health.consecutive, 0);
     assert!(health.rtt.is_some());
 }

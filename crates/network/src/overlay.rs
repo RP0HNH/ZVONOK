@@ -308,6 +308,21 @@ impl Node {
         self.start_overlay_with(builder).await
     }
 
+    /// Перезапуск транспорта с новыми параметрами (прокси/relay-only) без
+    /// участия пользователя — для автоматического обхода блокировок.
+    pub async fn restart_overlay(
+        self: &Arc<Self>,
+        relay: Option<&str>,
+        relay_only: bool,
+        proxy: Option<&str>,
+    ) -> Result<()> {
+        let old = self.overlay.lock().take();
+        if let Some(ep) = old {
+            ep.close().await;
+        }
+        self.start_overlay(relay, relay_only, proxy).await
+    }
+
     pub async fn start_overlay_with(
         self: &Arc<Self>,
         builder: iroh::endpoint::Builder,

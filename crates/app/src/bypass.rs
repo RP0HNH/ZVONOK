@@ -53,10 +53,19 @@ fn run(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Загружает и распаковывает Tor‑Portable, если его ещё нет. Возвращает каталог.
+/// Загружает и распаковывает Tor‑Portable, если его нет или он устарел
+/// (авто‑обновление из репозитория раз в неделю). Возвращает каталог.
 pub fn ensure_tor() -> Option<PathBuf> {
     if let Some(dir) = tor_dir() {
-        return Some(dir);
+        let stamp = dir.join(".updated");
+        let fresh = std::fs::metadata(&stamp)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|e| e < Duration::from_secs(7 * 24 * 3600)).unwrap_or(false))
+            .unwrap_or(false);
+        if fresh {
+            return Some(dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     let base = base_dir()?;
     let zip = base.join("tor-download.zip");
@@ -77,6 +86,7 @@ pub fn ensure_tor() -> Option<PathBuf> {
     std::fs::rename(&src, &dst).ok()?;
     let _ = std::fs::remove_file(&zip);
     let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::write(dst.join(".updated"), b"");
     tor_dir()
 }
 
@@ -153,4 +163,38 @@ fn port_open(port: u16) -> bool {
 /// Не блокирует runtime: загрузка/запуск Tor в blocking‑пуле.
 pub async fn tor_proxy() -> Option<String> {
     tokio::task::spawn_blocking(start_tor).await.ok().flatten()
+}
+
+/// «Открыл и работает»: ждём штатный relay; если он недоступен (блокировки РФ),
+/// автоматически скачиваем/запускаем Tor и перезапускаем транспорт через него.
+/// Никаких настроек от пользователя не требуется.
+pub async fn auto_fallback(core: std::sync::Arc<parking_lot::Mutex<crate::core::Core>>) {
+    let node = core.lock().node.clone();
+    for _ in 0..12 {
+        if node.relay_connected() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if node.relay_connected() {
+        return;
+    }
+    let Some(proxy) = tor_proxy().await else {
+        return;
+    };
+    let relay = core.lock().settings.relay_url.trim().to_owned();
+    if node
+        .restart_overlay(
+            (!relay.is_empty()).then_some(relay.as_str()),
+            true,
+            Some(&proxy),
+        )
+        .await
+        .is_ok()
+    {
+        core.lock().toast(
+            "Публичный узел недоступен — включён обход через Tor",
+            crate::core::ToastKind::Info,
+        );
+    }
 }

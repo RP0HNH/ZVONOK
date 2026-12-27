@@ -273,6 +273,7 @@ fn run() -> Result<()> {
         )
     };
     if internet {
+        let fallback = core.clone();
         let core = core.clone();
         rt.spawn(async move {
             if bypass_tor {
@@ -303,6 +304,8 @@ fn run() -> Result<()> {
                 core.lock().repaint();
             }
         });
+        // Авто‑обход без настроек: если штатный relay недоступен — Tor.
+        rt.spawn(bypass::auto_fallback(fallback));
     }
 
     let (win_pos, win_size) = {

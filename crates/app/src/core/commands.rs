@@ -620,6 +620,8 @@ async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
         c.toast("Подключение между сетями включено", ToastKind::Info);
     }
     c.repaint();
+    drop(c);
+    tokio::spawn(crate::bypass::auto_fallback(core.clone()));
     true
 }
 

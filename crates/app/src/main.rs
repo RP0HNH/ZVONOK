@@ -12,6 +12,7 @@
 mod adapter;
 mod bypass;
 mod core;
+mod hop;
 mod datadir;
 mod md;
 mod media;
@@ -80,6 +81,11 @@ fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--adapter") => return adapter::worker(false),
         Some("--test-adapter") => return adapter::worker(true),
+        Some("--hop1") => {
+            let listen = std::env::args().nth(2).unwrap_or_else(|| "0.0.0.0:443".into());
+            let rt = tokio::runtime::Runtime::new()?;
+            return rt.block_on(hop::run_hop1(&listen));
+        }
         _ => {}
     }
     #[cfg(feature = "shots")]
@@ -253,7 +259,7 @@ fn run() -> Result<()> {
     }
     let cmd_tx = core.lock().cmd_tx.clone();
     backend.run();
-    let (node, internet, relay, mut relay_only, mut proxy, bypass_tor) = {
+    let (node, internet, relay, mut relay_only, mut proxy, bypass_tor, two_hop, hop1) = {
         let c = core.lock();
         (
             c.node.clone(),
@@ -262,6 +268,8 @@ fn run() -> Result<()> {
             c.settings.relay_only,
             c.settings.proxy_url.trim().to_owned(),
             c.settings.bypass_tor,
+            c.settings.two_hop,
+            c.settings.hop1_url.trim().to_owned(),
         )
     };
     if internet {
@@ -272,6 +280,11 @@ fn run() -> Result<()> {
                     proxy = p;
                     relay_only = true;
                 }
+            }
+            // Two-hop: первый хоп — «белый» CONNECT-прокси, второй — relay.
+            if two_hop && !hop1.is_empty() {
+                proxy = hop1;
+                relay_only = true;
             }
             if let Err(e) = node
                 .start_overlay(

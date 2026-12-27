@@ -838,7 +838,14 @@ impl ZvonokApp {
                 "ZVONOK сам скачает Tor-Portable с GitHub, поднимет HTTP-туннель и пустит \
                  relay-трафик через него (TLS 443). Перезапустите ZVONOK после включения.",
             );
+        ui.checkbox(&mut c.settings.two_hop, "Two-hop relay (белый первый хоп)")
+            .on_hover_text(
+                "Клиент идёт через «белый» CONNECT-прокси (первый хоп) к зарубежному \
+                 relay (второй хоп). Первый хоп: zvonok --hop1 0.0.0.0:443 на белом VPS.",
+            );
         ui.collapsing("Прокси / обход ограничений (необязательно)", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut c.settings.hop1_url).hint_text("http://white-vps:443"));
+            ui.weak("Адрес первого хопа (CONNECT-прокси на «белом» IP). Второй хоп — relay выше.");
             ui.add(egui::TextEdit::singleline(&mut c.settings.proxy_url).hint_text("http://127.0.0.1:2080"));
             ui.weak(
                 "HTTP/SOCKS‑прокси для relay‑трафика (например локальный Xray/sing‑box). \

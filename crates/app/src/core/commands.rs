@@ -575,7 +575,7 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
 }
 
 async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
-    let (node, relay, mut relay_only, mut proxy, bypass_tor) = {
+    let (node, relay, mut relay_only, mut proxy, bypass_tor, two_hop, hop1) = {
         let c = core.lock();
         (
             c.node.clone(),
@@ -583,6 +583,8 @@ async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
             c.settings.relay_only,
             c.settings.proxy_url.trim().to_owned(),
             c.settings.bypass_tor,
+            c.settings.two_hop,
+            c.settings.hop1_url.trim().to_owned(),
         )
     };
     if bypass_tor {
@@ -590,6 +592,10 @@ async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
             proxy = p;
             relay_only = true;
         }
+    }
+    if two_hop && !hop1.is_empty() {
+        proxy = hop1;
+        relay_only = true;
     }
     let result = node
         .start_overlay(

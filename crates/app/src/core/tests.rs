@@ -111,6 +111,56 @@ fn virtual_chat_and_file_over_direct_quic() {
 }
 
 #[test]
+fn two_hop_friend_invite_via_connect_proxy() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, ba) = dir.peer(&rt, "Origin");
+    let (b, bb) = dir.peer(&rt, "Recipient");
+    let aid = a.lock().identity.user_id();
+    ba.run();
+    bb.run();
+    // Первый хоп (CONNECT-прокси) + relay; весь трафик узлов идёт через прокси.
+    // DNS не нужен: relay второго хопа передаётся прямо в приглашении.
+    let _server = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop_addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::hop::serve(listener));
+        let (map, _, server) = iroh::test_utils::run_relay_server().await.unwrap();
+        for core in [&a, &b] {
+            let node = core.lock().node.clone();
+            let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Custom(map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .clear_ip_transports()
+                .proxy_url(format!("http://{hop_addr}").parse().unwrap());
+            node.start_overlay_with(builder).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), node.overlay_online())
+                .await
+                .unwrap();
+        }
+        server
+    });
+    let b_relay = b
+        .lock()
+        .node
+        .overlay_address()
+        .unwrap()
+        .relay_urls()
+        .next()
+        .unwrap()
+        .to_string();
+    let invitation = network::vlan::with_relay(
+        network::vlan::invitation(&b.lock().identity.public_key().to_bytes()),
+        &b_relay,
+    );
+    a.lock()
+        .cmd_tx
+        .send(Cmd::FriendRequestAddr(invitation))
+        .unwrap();
+    wait_for(|| b.lock().friend_requests.iter().any(|r| r.user_id == aid));
+}
+
+#[test]
 fn virtual_screen_over_direct_quic() {
     screen_over_transport(Some(false));
 }

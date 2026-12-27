@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 pub const TOR_HTTP_PROXY: &str = "http://127.0.0.1:9080";
 const TOR_REPO_ZIP: &str =
     "https://codeload.github.com/Chara-Freedom/Tor-Portable/zip/refs/heads/main";
+// Запасной источник того же репозитория (codeload может быть недоступен в РФ).
+const TOR_REPO_ZIP_ALT: &str =
+    "https://github.com/Chara-Freedom/Tor-Portable/archive/refs/heads/main.zip";
 
 fn base_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
@@ -55,7 +58,7 @@ fn run(program: &str, args: &[&str]) -> bool {
 
 /// Загружает и распаковывает Tor‑Portable, если его нет или он устарел
 /// (авто‑обновление из репозитория раз в неделю). Возвращает каталог.
-pub fn ensure_tor() -> Option<PathBuf> {
+pub fn ensure_tor_with_proxy(proxy: Option<&str>) -> Option<PathBuf> {
     if let Some(dir) = tor_dir() {
         let stamp = dir.join(".updated");
         let fresh = std::fs::metadata(&stamp)
@@ -70,8 +73,25 @@ pub fn ensure_tor() -> Option<PathBuf> {
     let base = base_dir()?;
     let zip = base.join("tor-download.zip");
     let tmp = base.join("tor-extract");
-    if !run("curl", &["-L", "--fail", "--silent", "--show-error", "-o", zip.to_str()?, TOR_REPO_ZIP]) {
-        tracing::warn!("не удалось скачать Tor-Portable");
+    let mut args: Vec<String> = vec![
+        "-L".into(), "--fail".into(), "--silent".into(), "--show-error".into(),
+        "--connect-timeout".into(), "15".into(), "-o".into(), zip.to_str()?.to_owned(),
+    ];
+    if let Some(p) = proxy.filter(|p| !p.is_empty()) {
+        args.push("--proxy".into());
+        args.push(p.to_owned());
+    }
+    let mut ok = false;
+    for url in [TOR_REPO_ZIP, TOR_REPO_ZIP_ALT] {
+        let mut a: Vec<&str> = args.iter().map(String::as_str).collect();
+        a.push(url);
+        if run("curl", &a) {
+            ok = true;
+            break;
+        }
+    }
+    if !ok {
+        tracing::warn!("не удалось скачать Tor-Portable ни с одного источника");
         return None;
     }
     let _ = std::fs::create_dir_all(&tmp);
@@ -91,8 +111,8 @@ pub fn ensure_tor() -> Option<PathBuf> {
 }
 
 /// Запускает Tor (если ещё не запущен) и ждёт HTTP‑туннель. Возвращает URL прокси.
-pub fn start_tor() -> Option<String> {
-    let dir = ensure_tor()?;
+pub fn start_tor_with_proxy(proxy: Option<&str>) -> Option<String> {
+    let dir = ensure_tor_with_proxy(proxy)?;
     let tor_exe = find_tor_exe(&dir)?;
     let torrc = find_torrc(&dir).unwrap_or_else(|| {
         let p = dir.join("torrc");
@@ -102,25 +122,28 @@ pub fn start_tor() -> Option<String> {
     if port_open(9080) {
         return Some(TOR_HTTP_PROXY.to_owned());
     }
-    let mut cmd = std::process::Command::new(&tor_exe);
-    cmd.arg("-f").arg(&torrc).current_dir(&dir);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    if cmd.spawn().is_err() {
-        tracing::warn!("не удалось запустить Tor");
-        return None;
-    }
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(25) {
-        if port_open(9080) {
-            return Some(TOR_HTTP_PROXY.to_owned());
+    // Две попытки: мосты могут подняться не с первого раза.
+    for attempt in 0..2 {
+        let mut cmd = std::process::Command::new(&tor_exe);
+        cmd.arg("-f").arg(&torrc).current_dir(&dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        std::thread::sleep(Duration::from_millis(300));
+        if cmd.spawn().is_err() {
+            tracing::warn!("не удалось запустить Tor");
+            return None;
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(25) {
+            if port_open(9080) {
+                return Some(TOR_HTTP_PROXY.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        tracing::warn!(attempt, "Tor не поднял HTTP-туннель за 25 с");
     }
-    tracing::warn!("Tor не поднял HTTP-туннель за 25 с");
     None
 }
 
@@ -162,7 +185,14 @@ fn port_open(port: u16) -> bool {
 
 /// Не блокирует runtime: загрузка/запуск Tor в blocking‑пуле.
 pub async fn tor_proxy() -> Option<String> {
-    tokio::task::spawn_blocking(start_tor).await.ok().flatten()
+    tor_proxy_with_proxy(None).await
+}
+
+pub async fn tor_proxy_with_proxy(proxy: Option<String>) -> Option<String> {
+    tokio::task::spawn_blocking(move || start_tor_with_proxy(proxy.as_deref()))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// «Открыл и работает»: ждём штатный relay; если он недоступен (блокировки РФ),
@@ -179,20 +209,31 @@ pub async fn auto_fallback(core: std::sync::Arc<parking_lot::Mutex<crate::core::
     if node.relay_connected() {
         return;
     }
-    let Some(proxy) = tor_proxy().await else {
+    let (relay, cfg_proxy) = {
+        let c = core.lock();
+        (
+            c.settings.relay_url.trim().to_owned(),
+            c.settings.proxy_url.trim().to_owned(),
+        )
+    };
+    let Some(proxy) =
+        tor_proxy_with_proxy((!cfg_proxy.is_empty()).then_some(cfg_proxy)).await
+    else {
         return;
     };
-    let relay = core.lock().settings.relay_url.trim().to_owned();
     if node
         .restart_overlay(
             (!relay.is_empty()).then_some(relay.as_str()),
             true,
             Some(&proxy),
+            false,
         )
         .await
         .is_ok()
     {
-        core.lock().toast(
+        let mut c = core.lock();
+        c.tor_active = true;
+        c.toast(
             "Публичный узел недоступен — включён обход через Tor",
             crate::core::ToastKind::Info,
         );

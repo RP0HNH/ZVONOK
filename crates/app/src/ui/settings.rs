@@ -825,6 +825,32 @@ impl ZvonokApp {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(2));
         }
+        ui.checkbox(&mut c.settings.direct, "Прямое соединение (без зарубежных серверов)")
+            .on_hover_text(
+                "Обмен свежими приглашениями с endpoint'ами + встречный dial (пробивка NAT). \
+                 Трафик РФ→РФ не режется ТСПУ. Симметричный NAT с обеих сторон → авто‑Tor.",
+            );
+        if c.settings.direct {
+            match c.node.direct_public_addr() {
+                Some(a) => {
+                    ui.weak(format!("Ваш публичный адрес: {a}"));
+                }
+                None => {
+                    ui.weak("Публичный адрес: STUN недоступен. Обмен приглашениями всё равно работает.");
+                }
+            }
+            ui.weak(
+                "Отправляйте друзьям свежее приглашение — endpoint в нём актуален на момент \
+                 копирования. При симметричном NAT с обеих сторон автоматически включится Tor.",
+            );
+        }
+        if c.tor_active {
+            ui.weak("Обход через Tor активен");
+        }
+        ui.collapsing("STUN‑серверы (необязательно)", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut c.settings.stun_servers).hint_text("stun.example.org:3478"));
+            ui.weak("Пусто = встроенный набор. Несколько — через запятую или с новой строки.");
+        });
         ui.checkbox(&mut c.settings.relay_only, "Только ретранслятор")
             .on_hover_text(
                 "Для сетей с недоступным прямым UDP. Перезапустите ZVONOK после изменения.",

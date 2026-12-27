@@ -64,7 +64,7 @@ impl MediaBridge {
     pub fn route_name(&self) -> &'static str {
         match self.connection.paths().iter().find(|p| p.is_selected()) {
             Some(path) if path.is_relay() => "Ретранслятор",
-            Some(_) => "Прямой P2P",
+            Some(_) => "Прямое соединение",
             None => "Соединение",
         }
     }
@@ -213,7 +213,12 @@ mod dns {
     }
 }
 
-pub fn internet_builder(proxy: Option<&str>) -> iroh::endpoint::Builder {
+pub fn internet_builder(proxy: Option<&str>, direct: bool) -> iroh::endpoint::Builder {
+    // Прямой режим: без зарубежных DNS/pkarr и без публичных relay — только
+    // QUIC/UDP между ПК. Обнаружение адресов — через приглашение (ep) и STUN.
+    if direct {
+        return Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+    }
     let builder = Endpoint::builder(presets::N0).proxy_from_env();
     // Явный прокси (обход ограничений): весь HTTPS/relay-трафик идёт через него.
     let builder = match proxy.and_then(|p| p.parse().ok()) {
@@ -243,6 +248,17 @@ impl Node {
         let mut link = crate::vlan::invitation(&self.identity.public_key().to_bytes());
         if let Some(index) = self.home_tag() {
             link.push_str(&format!("?r={index}"));
+        }
+        // Прямой режим: несём свежие публичные endpoint'ы для встречного dial.
+        if self.direct_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(addr) = self.overlay_address() {
+                let eps: Vec<std::net::SocketAddr> = addr
+                    .ip_addrs()
+                    .copied()
+                    .filter(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
+                    .collect();
+                link = crate::vlan::with_endpoints(link, &eps);
+            }
         }
         link
     }
@@ -291,16 +307,23 @@ impl Node {
         relay: Option<&str>,
         relay_only: bool,
         proxy: Option<&str>,
+        direct: bool,
     ) -> Result<()> {
-        let builder = internet_builder(proxy);
-        let builder = if let Some(value) = relay {
-            builder.relay_mode(RelayMode::custom([value.parse()?]))
+        self.direct_mode
+            .store(direct, std::sync::atomic::Ordering::Relaxed);
+        let builder = internet_builder(proxy, direct);
+        let builder = if !direct {
+            if let Some(value) = relay {
+                builder.relay_mode(RelayMode::custom([value.parse()?]))
+            } else {
+                builder
+            }
         } else {
             builder
         };
         // «Только ретранслятор»: без прямого UDP — весь трафик через TLS 443.
         // Помогает там, где провайдер/файрвол режет UDP и пробивку NAT.
-        let builder = if relay_only {
+        let builder = if relay_only && !direct {
             builder.clear_ip_transports()
         } else {
             builder
@@ -308,19 +331,25 @@ impl Node {
         self.start_overlay_with(builder).await
     }
 
-    /// Перезапуск транспорта с новыми параметрами (прокси/relay-only) без
-    /// участия пользователя — для автоматического обхода блокировок.
+    /// Перезапуск транспорта с новыми параметрами (прокси/relay-only/прямой)
+    /// без участия пользователя — для автоматического обхода блокировок.
     pub async fn restart_overlay(
         self: &Arc<Self>,
         relay: Option<&str>,
         relay_only: bool,
         proxy: Option<&str>,
+        direct: bool,
     ) -> Result<()> {
         let old = self.overlay.lock().take();
         if let Some(ep) = old {
             ep.close().await;
         }
-        self.start_overlay(relay, relay_only, proxy).await
+        self.start_overlay(relay, relay_only, proxy, direct).await
+    }
+
+    /// Публичный endpoint прямого режима (для приглашений/статуса).
+    pub fn direct_public_addr(&self) -> Option<std::net::SocketAddr> {
+        *self.direct_public.lock()
     }
 
     pub async fn start_overlay_with(
@@ -339,10 +368,30 @@ impl Node {
             .bind()
             .await?;
         *self.overlay.lock() = Some(endpoint.clone());
-        // Принимающая сторона должна сразу выйти в сеть (relay), иначе друг
-        // не найдёт её адрес и упрётся в таймаут маршрута. Повторяем, пока
-        // relay-сессия не установлена (сеть могла подняться не сразу).
-        {
+        if self.direct_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            // Прямой режим: учим свой публичный endpoint (STUN) и объявляем его,
+            // чтобы приглашение несло свежие адреса для встречного dial.
+            let ep = endpoint.clone();
+            let node = self.clone();
+            tokio::spawn(async move {
+                let custom = node.stun_servers.lock().clone();
+                let servers: Vec<String> = if custom.is_empty() {
+                    crate::stun::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect()
+                } else {
+                    custom
+                };
+                if let Some(addr) =
+                    crate::stun::public_addr(&servers, Duration::from_secs(3)).await
+                {
+                    ep.add_external_addr(addr).await;
+                    *node.direct_public.lock() = Some(addr);
+                } else {
+                    tracing::warn!("STUN недоступен — публичный адрес не определён");
+                }
+            });
+        } else {
+            // Принимающая сторона должна сразу выйти в сеть (relay), иначе друг
+            // не найдёт её адрес и упрётся в таймаут маршрута.
             let ep = endpoint.clone();
             let node = self.clone();
             tokio::spawn(async move {
@@ -390,7 +439,7 @@ impl Node {
     }
 
     pub async fn connect_overlay(self: &Arc<Self>, public_key: [u8; 32]) -> Result<UserId> {
-        self.connect_with_hint(public_key, None, None).await
+        self.connect_with_hint(public_key, None, None, &[]).await
     }
 
     pub(crate) async fn connect_with_hint(
@@ -398,8 +447,13 @@ impl Node {
         public_key: [u8; 32],
         relay: Option<u8>,
         relay_url: Option<&str>,
+        eps: &[std::net::SocketAddr],
     ) -> Result<UserId> {
         let mut addr = EndpointAddr::new(EndpointId::from_bytes(&public_key)?);
+        // Прямые endpoint'ы из приглашения — для встречного dial без relay.
+        for ep in eps {
+            addr = addr.with_ip_addr(*ep);
+        }
         // Свой ретранслятор из приглашения/настроек важнее публичного индекса.
         if let Some(url) = relay_url.and_then(|u| u.parse().ok()) {
             addr = addr.with_relay_url(url);
@@ -442,6 +496,25 @@ impl Node {
             .await
             .context("Истекло время подключения")?
         };
+        // Прямые endpoint'ы в приглашении: встречный dial серией попыток
+        // открывает NAT-пинхолы (cone NAT). Симметричный NAT с обеих сторон
+        // без координатора не пробивается — тогда сработает запас (Tor/relay).
+        if address.ip_addrs().next().is_some() {
+            for _ in 0..5 {
+                if let Ok(ch) = dial(address.clone(), 3).await {
+                    let (ready, rx) = tokio::sync::oneshot::channel();
+                    let node = self.clone();
+                    tokio::spawn(async move { node.serve_channel(ch, Some(ready)).await });
+                    rx.await?;
+                    return Ok(remote);
+                }
+                if connected() {
+                    return Ok(remote);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            tracing::warn!("Прямой dial не пробил NAT — пробую запасные маршруты");
+        }
         let channel = match dial(address.clone(), 12).await {
             Ok(ch) => ch,
             Err(first) => {
@@ -557,7 +630,7 @@ mod tests {
                     }
                 }
             });
-            let builder = internet_builder(None);
+            let builder = internet_builder(None, false);
             let mode = std::env::var("ZVONOK_TEST_TRANSPORT").unwrap_or_default();
             let builder = if matches!(mode.as_str(), "single-relay" | "split-relay") {
                 let relay = if mode == "split-relay" && name == "recipient" {
@@ -591,6 +664,7 @@ mod tests {
                     lan: None,
                     relay: None,
                     relay_url: None,
+                    eps: Vec::new(),
                 })
                 .await;
             if result.is_ok() {

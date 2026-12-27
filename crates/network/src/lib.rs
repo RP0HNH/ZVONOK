@@ -17,6 +17,7 @@ use snow::{Builder, HandshakeState, TransportState};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod overlay;
+pub mod stun;
 pub mod vlan;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
@@ -360,6 +361,12 @@ pub mod node {
         pub disconnects_tx: mpsc::Sender<UserId>,
         pub(crate) identity: Arc<Identity>,
         pub(crate) overlay: Mutex<Option<iroh::Endpoint>>,
+        /// Прямой режим (без зарубежных серверов обнаружения/relay).
+        pub direct_mode: std::sync::atomic::AtomicBool,
+        /// Выученный публичный endpoint (STUN/UPnP) для приглашений.
+        pub direct_public: Mutex<Option<std::net::SocketAddr>>,
+        /// Свой список STUN‑серверов (пусто = встроенный набор).
+        pub stun_servers: Mutex<Vec<String>>,
     }
 
     fn priority_request(req: &Request) -> bool {
@@ -394,6 +401,9 @@ pub mod node {
                 disconnects_tx,
                 identity,
                 overlay: Mutex::new(None),
+                direct_mode: std::sync::atomic::AtomicBool::new(false),
+                direct_public: Mutex::new(None),
+                stun_servers: Mutex::new(Vec::new()),
             })
         }
 

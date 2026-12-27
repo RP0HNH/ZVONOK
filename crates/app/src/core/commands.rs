@@ -575,7 +575,7 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
 }
 
 async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
-    let (node, relay, mut relay_only, mut proxy, bypass_tor, two_hop, hop1) = {
+    let (node, relay, mut relay_only, mut proxy, bypass_tor, two_hop, hop1, direct, stun) = {
         let c = core.lock();
         (
             c.node.clone(),
@@ -585,8 +585,18 @@ async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
             c.settings.bypass_tor,
             c.settings.two_hop,
             c.settings.hop1_url.trim().to_owned(),
+            c.settings.direct,
+            c.settings.stun_servers.clone(),
         )
     };
+    if !stun.trim().is_empty() {
+        *node.stun_servers.lock() = stun
+            .split(['\n', ';', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
     if bypass_tor {
         if let Some(p) = crate::bypass::tor_proxy().await {
             proxy = p;
@@ -602,6 +612,7 @@ async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
             (!relay.is_empty()).then_some(relay.as_str()),
             relay_only,
             (!proxy.is_empty()).then_some(proxy.as_str()),
+            direct,
         )
         .await;
     let mut c = core.lock();
@@ -676,6 +687,8 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                 let relay = c.settings.relay_url.trim();
                 (c.settings.internet && !relay.is_empty()).then(|| relay.to_owned())
             });
+            // Прямые endpoint'ы из приглашения — для встречного dial без relay.
+            dest.eps = network::vlan::endpoints_override(addr);
             dest
         });
         let sock = addr
@@ -816,9 +829,20 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
             c.repaint();
         }
         Err(e) => {
+            let direct = core.lock().settings.direct;
             let mut c = core.lock();
             c.toast(format!("Не удалось подключиться: {e:#}"), ToastKind::Error);
             c.repaint();
+            drop(c);
+            // Прямой режим не пробил NAT (симметричный с обеих сторон) —
+            // автоматически запускаем запасной обход (Tor), если друг не в сети.
+            if direct {
+                if let Some(id) = known {
+                    if !node.is_connected(id) {
+                        tokio::spawn(crate::bypass::auto_fallback(core.clone()));
+                    }
+                }
+            }
         }
     }
 }

@@ -259,7 +259,7 @@ fn run() -> Result<()> {
     }
     let cmd_tx = core.lock().cmd_tx.clone();
     backend.run();
-    let (node, internet, relay, mut relay_only, mut proxy, bypass_tor, two_hop, hop1) = {
+    let (node, internet, relay, mut relay_only, mut proxy, bypass_tor, two_hop, hop1, direct, stun) = {
         let c = core.lock();
         (
             c.node.clone(),
@@ -270,8 +270,18 @@ fn run() -> Result<()> {
             c.settings.bypass_tor,
             c.settings.two_hop,
             c.settings.hop1_url.trim().to_owned(),
+            c.settings.direct,
+            c.settings.stun_servers.clone(),
         )
     };
+    if !stun.trim().is_empty() {
+        *node.stun_servers.lock() = stun
+            .split(['\n', ';', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
     if internet {
         let fallback = core.clone();
         let core = core.clone();
@@ -280,6 +290,7 @@ fn run() -> Result<()> {
                 if let Some(p) = bypass::tor_proxy().await {
                     proxy = p;
                     relay_only = true;
+                    core.lock().tor_active = true;
                 }
             }
             // Two-hop: первый хоп — «белый» CONNECT-прокси, второй — relay.
@@ -292,6 +303,7 @@ fn run() -> Result<()> {
                     (!relay.is_empty()).then_some(relay.as_str()),
                     relay_only,
                     (!proxy.is_empty()).then_some(proxy.as_str()),
+                    direct,
                 )
                 .await
             {

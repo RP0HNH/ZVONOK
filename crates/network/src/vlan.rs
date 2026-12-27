@@ -35,14 +35,42 @@ pub fn invitation(key: &[u8; 32]) -> String {
     )
 }
 
-/// Отрезает хвост `?relay=`/`&relay=` (свой ретранслятор), если он есть.
+/// Отрезает хвосты параметров (`?relay=`/`&relay=`/`?ep=`/`&ep=`), если есть.
 fn cut_relay(text: &str) -> &str {
-    for marker in ["?relay=", "&relay="] {
+    let mut end = text.len();
+    for marker in ["?relay=", "&relay=", "?ep=", "&ep="] {
         if let Some(pos) = text.find(marker) {
-            return &text[..pos];
+            end = end.min(pos);
         }
     }
-    text
+    &text[..end]
+}
+
+/// Прямые endpoint'ы из приглашения (`&ep=IP:port`, допускается несколько).
+pub fn endpoints_override(text: &str) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for marker in ["?ep=", "&ep="] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(marker) {
+            let val = &rest[pos + marker.len()..];
+            let val = val.split('&').next().unwrap_or(val);
+            if let Ok(a) = val.parse::<SocketAddr>() {
+                out.push(a);
+            }
+            rest = &rest[pos + marker.len()..];
+        }
+    }
+    out
+}
+
+/// Добавляет прямые endpoint'ы в приглашение для встречного dial.
+pub fn with_endpoints(link: String, eps: &[SocketAddr]) -> String {
+    let mut l = link;
+    for a in eps {
+        let sep = if l.contains('?') { '&' } else { '?' };
+        l = format!("{l}{sep}ep={a}");
+    }
+    l
 }
 
 /// URL своего ретранслятора из приглашения (`?relay=https://…`).
@@ -118,6 +146,7 @@ pub fn resolve(
 pub struct Destination {
     pub relay: Option<u8>,
     pub relay_url: Option<String>,
+    pub eps: Vec<SocketAddr>,
     pub id: UserId,
     pub lan: Option<SocketAddr>,
     pub key: Option<[u8; 32]>,
@@ -201,7 +230,7 @@ impl Node {
             crypto::user_id_from_public_key(&key) == id,
             "Код не принадлежит выбранному профилю"
         );
-        self.connect_with_hint(key, dest.relay, dest.relay_url.as_deref())
+        self.connect_with_hint(key, dest.relay, dest.relay_url.as_deref(), &dest.eps)
             .await
     }
 }
@@ -222,5 +251,34 @@ mod tests {
         assert!(resolve("zv://127.0.0.1", [a]).is_err());
         assert!(split_invitation("zv://10.1.1.1/zv1-x?r=https://example.org").is_err());
         assert!(resolve("zv://10.7.7.7/invalid", [a]).is_err());
+    }
+
+    #[test]
+    fn invitation_endpoints_roundtrip_and_backward_compat() {
+        let key = [9u8; 32];
+        let base = invitation(&key);
+        // Старый формат без ep работает как раньше.
+        assert!(endpoints_override(&base).is_empty());
+        assert!(resolve(&base, []).is_ok());
+        let eps = [
+            "203.0.113.7:40000".parse().unwrap(),
+            "198.51.100.2:40001".parse().unwrap(),
+        ];
+        let link = with_endpoints(base.clone(), &eps);
+        assert_eq!(endpoints_override(&link), eps.to_vec());
+        // ep не мешает разбору кода/виртуального адреса.
+        assert!(resolve(&link, []).is_ok());
+        // Совместимость с ?r= и ?relay=.
+        let with_r = format!("{base}?r=1");
+        let link2 = with_endpoints(with_r.clone(), &eps);
+        assert_eq!(split_invitation(&link2).unwrap().1, Some(1));
+        assert_eq!(endpoints_override(&link2), eps.to_vec());
+        let link3 = with_relay(link2, "https://relay.example.org");
+        assert_eq!(
+            relay_override(&link3).as_deref(),
+            Some("https://relay.example.org")
+        );
+        assert_eq!(endpoints_override(&link3), eps.to_vec());
+        assert!(resolve(&link3, []).is_ok());
     }
 }

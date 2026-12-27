@@ -166,6 +166,60 @@ fn virtual_screen_over_direct_quic() {
 }
 
 #[test]
+fn direct_p2p_mesh_no_relay_no_dns() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, ba) = dir.peer(&rt, "A");
+    let (b, bb) = dir.peer(&rt, "B");
+    let (c, cc) = dir.peer(&rt, "C");
+    ba.run();
+    bb.run();
+    cc.run();
+    // Прямой транспорт: Minimal + RelayMode::Disabled, без DNS/pkarr и relay.
+    rt.block_on(async {
+        for core in [&a, &b, &c] {
+            let node = core.lock().node.clone();
+            node.start_overlay_with(network::overlay::internet_builder(None, true))
+                .await
+                .unwrap();
+        }
+    });
+    let cores = [&a, &b, &c];
+    // Все пары одновременно (mesh), dial по прямым endpoint'ам из «приглашения».
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == j {
+                continue;
+            }
+            let (x, y) = (cores[i], cores[j]);
+            let y_id = y.lock().identity.user_id();
+            let y_key = y.lock().identity.public_key().to_bytes();
+            let eps: Vec<std::net::SocketAddr> = y
+                .lock()
+                .node
+                .overlay_address()
+                .unwrap()
+                .ip_addrs()
+                .copied()
+                .collect();
+            assert!(!eps.is_empty(), "у узла должны быть прямые адреса");
+            let x_node = x.lock().node.clone();
+            let dest = network::vlan::Destination {
+                relay: None,
+                relay_url: None,
+                eps,
+                id: y_id,
+                lan: None,
+                key: Some(y_key),
+            };
+            rt.block_on(x_node.connect_virtual(dest)).unwrap();
+            assert!(x_node.is_connected(y_id));
+            assert_eq!(x_node.route(y_id).unwrap().route_name(), "Прямое соединение");
+        }
+    }
+}
+
+#[test]
 fn virtual_invitation_prefers_lan_and_remembers_short_address() {
     let dir = Sandbox::new();
     let rt = Runtime::new().unwrap();
@@ -208,6 +262,7 @@ fn virtual_stale_lan_falls_back_to_relay_then_upgrades_to_lan() {
     let mut dest = network::vlan::Destination {
         relay: None,
         relay_url: None,
+        eps: Vec::new(),
         id: bid,
         key: Some(b.lock().identity.public_key().to_bytes()),
         lan: Some(([127, 0, 0, 1], other.lock().actual_tcp_port).into()),
@@ -261,7 +316,7 @@ fn chat_and_file(overlay: Option<bool>) {
             a.lock()
                 .node
                 .route(bid)
-                .is_some_and(|p| p.route_name() == "Прямой P2P")
+                .is_some_and(|p| p.route_name() == "Прямое соединение")
         });
     }
     if overlay == Some(true) {
@@ -468,7 +523,7 @@ fn voice_scenario(overlay: Option<bool>, mixed: bool) {
             a.lock()
                 .node
                 .route(bid)
-                .is_some_and(|p| p.route_name() == "Прямой P2P")
+                .is_some_and(|p| p.route_name() == "Прямое соединение")
         });
     }
     if overlay == Some(true) {
@@ -508,7 +563,7 @@ fn voice_scenario(overlay: Option<bool>, mixed: bool) {
                 .as_ref()
                 .unwrap()
                 .route_name()
-                == "Прямой P2P"
+                == "Прямое соединение"
         });
     }
     send(&a, Cmd::StartCall(chat.chat_id));
@@ -909,7 +964,7 @@ fn screen_over_transport(overlay: Option<bool>) {
             a.lock()
                 .node
                 .route(bid)
-                .is_some_and(|p| p.route_name() == "Прямой P2P")
+                .is_some_and(|p| p.route_name() == "Прямое соединение")
         });
     }
     if overlay == Some(true) {
@@ -1627,7 +1682,7 @@ fn public_relay_friend_request_without_ip_or_lookup() {
             (&first, iroh::defaults::prod::default_na_east_relay()),
             (&second, iroh::defaults::prod::default_eu_relay()),
         ] {
-            let builder = network::overlay::internet_builder(None)
+            let builder = network::overlay::internet_builder(None, false)
                 .clear_ip_transports()
                 .clear_address_lookup()
                 .relay_mode(RelayMode::Custom(relay.into()));
@@ -1777,6 +1832,7 @@ fn adapter_packet_over_relay_uses_authenticated_source_and_membership() {
                 key: Some(key),
                 relay: None,
                 relay_url: None,
+                eps: Vec::new(),
                 lan: None,
             })
             .await

@@ -123,6 +123,8 @@ pub struct Settings {
     pub bypass_tor: bool,
     pub two_hop: bool,
     pub hop1_url: String,
+    pub direct: bool,
+    pub stun_servers: String,
     pub contact_keys: HashMap<String, String>,
     pub contact_relays: HashMap<String, u8>,
     pub file_rate_kbps: u32,
@@ -187,6 +189,8 @@ impl Default for Settings {
             bypass_tor: false,
             two_hop: false,
             hop1_url: String::new(),
+            direct: false,
+            stun_servers: String::new(),
             contact_keys: HashMap::new(),
             contact_relays: HashMap::new(),
             file_rate_kbps: 0,
@@ -545,6 +549,8 @@ pub struct Core {
     /// показываем подсказку и кнопку перезапуска от администратора.
     pub screen_input_blocked: bool,
     pub screen_input_warn_at: Option<std::time::Instant>,
+    /// Обход через Tor активен (авто‑fallback или тумблер).
+    pub tor_active: bool,
     /// Ctrl+Esc на раздающей стороне: живёт только пока управление разрешено.
     pub ctrl_esc: Option<hotkey::Guard>,
     /// Автоперезапуск звука после отказа устройства: не более 3 попыток за минуту.
@@ -648,6 +654,7 @@ impl Core {
             key,
             relay: self.settings.contact_relays.get(&hex).copied(),
             relay_url: None,
+            eps: Vec::new(),
         }
     }
 
@@ -1453,6 +1460,7 @@ pub fn build_core(
         pending_screen: None,
         screen_input_blocked: false,
         screen_input_warn_at: None,
+        tor_active: false,
         ctrl_esc: None,
         audio_restarts: 0,
         audio_restart_at: std::time::Instant::now(),

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+audio.workspace = true
 protocol.workspace = true
 crypto.workspace = true
 windows.workspace = true
@@ -13,3 +14,5 @@ crossbeam-channel.workspace = true
 anyhow.workspace = true
 rand.workspace = true
 socket2.workspace = true
+[build-dependencies]
+cc = "1"

@@ -35,12 +35,24 @@ pub fn invitation(key: &[u8; 32]) -> String {
     )
 }
 
+pub fn split_invitation(text: &str) -> Result<(&str, Option<u8>)> {
+    let Some((link, tag)) = text.split_once("?r=") else {
+        return Ok((text, None));
+    };
+    ensure!(
+        link.contains("/zv1-") && matches!(tag, "0" | "1" | "2" | "3"),
+        "Неверное приглашение ZVONOK"
+    );
+    Ok((link, Some(tag.parse()?)))
+}
+
 /// A full address carries the public contact code for the first connection.
 /// A short address is usable only inside a known, unambiguous directory.
 pub fn resolve(
     text: &str,
     known: impl IntoIterator<Item = UserId>,
 ) -> Result<(UserId, Option<[u8; 32]>)> {
+    let (text, _) = split_invitation(text)?;
     let value = text
         .strip_prefix("zv://")
         .context("Неверная схема адреса ZVONOK")?;
@@ -72,6 +84,7 @@ pub fn resolve(
 /// Short addresses are only aliases. All services route by the full peer ID.
 #[derive(Clone, Copy, Debug)]
 pub struct Destination {
+    pub relay: Option<u8>,
     pub id: UserId,
     pub lan: Option<SocketAddr>,
     pub key: Option<[u8; 32]>,
@@ -156,7 +169,7 @@ impl Node {
             crypto::user_id_from_public_key(&key) == id,
             "Код не принадлежит выбранному профилю"
         );
-        self.connect_overlay(key).await
+        self.connect_with_hint(key, dest.relay).await
     }
 }
 
@@ -174,6 +187,7 @@ mod tests {
         assert!(resolve(&link, [a, b]).is_err());
         assert!(resolve(&link, []).is_err());
         assert!(resolve("zv://127.0.0.1", [a]).is_err());
+        assert!(split_invitation("zv://10.1.1.1/zv1-x?r=https://example.org").is_err());
         assert!(resolve("zv://10.7.7.7/invalid", [a]).is_err());
     }
 }

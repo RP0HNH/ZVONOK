@@ -115,6 +115,7 @@ impl std::fmt::Debug for DesktopSecret {
 /// Only the owner of the source resolves paths. Peers see basenames and sizes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClipMeta {
+    Bitmap(u64),
     Text(u64),
     Files(Vec<(String, u64)>),
 }
@@ -128,10 +129,23 @@ pub enum ClipOp {
     Cancel,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum NetworkAction {
+    Invite { name: String, ip: [u8; 4] },
+    Ready { host: u8 },
+    Leave,
+}
+
 /// Запрос клиента к хосту (или к равному узлу для друзей/звонков).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
+    VirtualNetwork {
+        id: [u8; 16],
+        action: NetworkAction,
+    },
     Hello {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<u8>,
         protocol_version: u32,
         app_version: String,
         profile: ProfileInfo,
@@ -266,6 +280,8 @@ pub enum Request {
         session_id: String,
     },
     ScreenOffer {
+        #[serde(default)]
+        hevc: bool,
         session_id: String,
         udp_port: u16,
         width: u32,
@@ -274,6 +290,10 @@ pub enum Request {
         key_b64: String,
     },
     ScreenAnswer {
+        #[serde(default)]
+        sound: bool,
+        #[serde(default)]
+        hevc: bool,
         session_id: String,
         accept: bool,
         udp_port: u16,
@@ -286,6 +306,8 @@ pub enum Request {
     },
     /// Разрешение зрителю управлять мышью и клавиатурой (решает хозяин).
     ScreenControl {
+        #[serde(default)]
+        motion: bool,
         session_id: String,
         allow: bool,
         #[serde(default)]
@@ -349,6 +371,8 @@ pub enum ResponseBody {
     Clipboard(ClipMeta),
     ClipboardData(String),
     Hello {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<u8>,
         protocol_version: u32,
         profile: ProfileInfo,
     },

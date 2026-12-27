@@ -158,6 +158,15 @@ impl ZvonokApp {
                     );
                 }
             }
+            if let Some(h) = &self.core.lock().screen_host {
+                if h.handle.sound_capable() {
+                    let mut enabled = h.handle.system_audio();
+                    if ui.checkbox(&mut enabled,"Звук ПК").on_hover_text("Передавать звук других программ. Windows исключает этот процесс ZVONOK и дочерние процессы.").changed(){h.handle.set_system_audio(enabled);}
+                    if let Some(e) = &h.handle.stats.lock().unwrap().audio_error {
+                        ui.weak("Ошибка звука").on_hover_text(e);
+                    }
+                }
+            }
             let caption = if viewers > 1 {
                 format!("Экран → {label} +{}", viewers - 1)
             } else {
@@ -333,9 +342,18 @@ impl ZvonokApp {
 
     fn copy_contact_code(&self, ui: &Ui) {
         let mut c = self.core.lock();
-        ui.ctx().copy_text(network::vlan::invitation(
-            &c.identity.public_key().to_bytes(),
-        ));
+        if c.settings.internet
+            && !c.node.relay_connected()
+            && c.settings.relay_url.trim().is_empty()
+        {
+            c.toast(
+                "Ждём сеть. Скопируйте приглашение после подключения ретранслятора.",
+                ToastKind::Info,
+            );
+            self.cmd(Cmd::EnableInternet);
+            return;
+        }
+        ui.ctx().copy_text(c.node.invitation());
         c.toast(
             "Приглашение скопировано. Отправьте его другу.",
             ToastKind::Info,

@@ -99,12 +99,15 @@ fn ddrain(st: &DShared) {
             pEvents: std::mem::ManuallyDrop::new(None),
         };
         let mut status = 0u32;
-        match unsafe {
+        let result = unsafe {
             st.mft
                 .ProcessOutput(0, std::slice::from_mut(&mut out), &mut status)
-        } {
+        };
+        let sample = out.pSample.take();
+        out.pEvents.take();
+        match result {
             Ok(()) => {
-                if let Some(sample) = out.pSample.take() {
+                if let Some(sample) = sample {
                     if let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() } {
                         let mut ptr = std::ptr::null_mut();
                         let mut len = 0u32;
@@ -121,7 +124,7 @@ fn ddrain(st: &DShared) {
                                     .unwrap_or((0, 0))
                             };
                             if w > 0 && h > 0 && nv12.len() >= w * h * 3 / 2 {
-                                let _ = st.out.send(RawFrame {
+                                let _ = st.out.try_send(RawFrame {
                                     nv12,
                                     buf_w: w,
                                     buf_h: h,
@@ -132,7 +135,7 @@ fn ddrain(st: &DShared) {
                         }
                     }
                 }
-                let _ = out.pEvents.take();
+                break;
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -191,6 +194,7 @@ pub struct Decoder {
     out_size: u32,
     pts: i64,
     header_done: bool,
+    hevc: bool,
     in_buf: IMFMediaBuffer,
     pump: Option<Arc<DShared>>,
     rx: Option<Receiver<RawFrame>>,
@@ -199,15 +203,23 @@ pub struct Decoder {
 // Используется одним потоком-владельцем.
 unsafe impl Send for Decoder {}
 
-fn configure(mft: &IMFTransform, width: u32, height: u32) -> Result<()> {
+fn configure(mft: &IMFTransform, width: u32, height: u32, hevc: bool) -> Result<()> {
     unsafe {
         if let Ok(a) = mft.GetAttributes() {
+            let _ = a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             let _ = a.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
             let _ = a.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, 1);
         }
         let inp = MFCreateMediaType()?;
         inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        inp.SetGUID(
+            &MF_MT_SUBTYPE,
+            if hevc {
+                &MFVideoFormat_HEVC
+            } else {
+                &MFVideoFormat_H264
+            },
+        )?;
         inp.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
         inp.SetUINT64(&MF_MT_FRAME_RATE, (30u64 << 32) | 1)?;
         inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
@@ -226,6 +238,9 @@ fn configure(mft: &IMFTransform, width: u32, height: u32) -> Result<()> {
 
 impl Decoder {
     pub fn open(width: u32, height: u32) -> Result<Self> {
+        Self::open_codec(width, height, false)
+    }
+    pub fn open_codec(width: u32, height: u32, hevc: bool) -> Result<Self> {
         unsafe {
             MFStartup(MF_VERSION, 0)?;
             let mut candidates: Vec<IMFTransform> = Vec::new();
@@ -234,11 +249,17 @@ impl Decoder {
                 None,
                 CLSCTX_INPROC_SERVER,
             ) {
-                candidates.push(m);
+                if !hevc {
+                    candidates.push(m);
+                }
             }
             let input = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_H264,
+                guidSubtype: if hevc {
+                    MFVideoFormat_HEVC
+                } else {
+                    MFVideoFormat_H264
+                },
             };
             let output = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
@@ -248,7 +269,10 @@ impl Decoder {
             let mut n = 0u32;
             if MFTEnumEx(
                 MFT_CATEGORY_VIDEO_DECODER,
-                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                MFT_ENUM_FLAG_HARDWARE
+                    | MFT_ENUM_FLAG_SYNCMFT
+                    | MFT_ENUM_FLAG_ASYNCMFT
+                    | MFT_ENUM_FLAG_SORTANDFILTER,
                 Some(&input),
                 Some(&output),
                 &mut ptr,
@@ -256,10 +280,14 @@ impl Decoder {
             )
             .is_ok()
             {
-                let acts: Vec<IMFActivate> = std::slice::from_raw_parts(ptr, n as usize)
-                    .iter()
-                    .filter_map(|a| a.clone())
-                    .collect();
+                let acts: Vec<IMFActivate> = if n == 0 {
+                    vec![]
+                } else {
+                    std::slice::from_raw_parts_mut(ptr, n as usize)
+                        .iter_mut()
+                        .filter_map(Option::take)
+                        .collect()
+                };
                 CoTaskMemFree(Some(ptr as *const _));
                 for act in acts {
                     if let Ok(m) = act.ActivateObject::<IMFTransform>() {
@@ -269,7 +297,7 @@ impl Decoder {
             }
             let mut last_err = anyhow::anyhow!("нет доступных декодировщиков H.264");
             for mft in candidates {
-                if let Err(e) = configure(&mft, width, height) {
+                if let Err(e) = configure(&mft, width, height, hevc) {
                     last_err = e;
                     continue;
                 }
@@ -279,7 +307,7 @@ impl Decoder {
                 let out_size = info.cbSize;
                 let (pump, rx) = match mft.cast::<IMFMediaEventGenerator>() {
                     Ok(events) => {
-                        let (tx, rx) = bounded::<RawFrame>(8);
+                        let (tx, rx) = bounded::<RawFrame>(2);
                         let st = Arc::new(DShared {
                             mft: mft.clone(),
                             events,
@@ -308,7 +336,8 @@ impl Decoder {
                     provides_samples,
                     out_size,
                     pts: 0,
-                    header_done: false,
+                    header_done: hevc,
+                    hevc,
                     // Декодер смотрит на выделенный размер входного буфера:
                     // малый буфер приводит к вечному NEED_MORE_INPUT.
                     in_buf: MFCreateMemoryBuffer(4 * 1024 * 1024)?,
@@ -316,6 +345,7 @@ impl Decoder {
                     rx,
                 });
             }
+            let _ = MFShutdown();
             Err(last_err)
         }
     }
@@ -323,6 +353,10 @@ impl Decoder {
     /// Подаёт Annex B-пакет; None — готового кадра пока нет.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Option<DecodedFrame>> {
         unsafe {
+            anyhow::ensure!(
+                !packet.is_empty() && packet.len() <= 4 * 1024 * 1024,
+                "Размер кадра вне допустимых границ"
+            );
             if !self.header_done {
                 if let Some(hdr) = extract_seq_header(packet) {
                     if let Ok(mt) = self.mft.GetInputCurrentType(0) {
@@ -333,6 +367,9 @@ impl Decoder {
                     self.header_done = true;
                 }
             }
+            if self.pump.is_some() {
+                self.in_buf = MFCreateMemoryBuffer(packet.len() as u32)?;
+            }
             let mut ptr = std::ptr::null_mut();
             self.in_buf.Lock(&mut ptr, None, None)?;
             std::ptr::copy_nonoverlapping(packet.as_ptr(), ptr, packet.len());
@@ -342,7 +379,7 @@ impl Decoder {
             sample.AddBuffer(&self.in_buf)?;
             sample.SetSampleTime(self.pts)?;
             sample.SetSampleDuration(333_333)?;
-            if contains_idr(packet) {
+            if !self.hevc && contains_idr(packet) {
                 sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
             }
             self.pts += 333_333;
@@ -364,9 +401,7 @@ impl Decoder {
                     drop(credits);
                 }
                 pump.mft.ProcessInput(0, &sample, 0)?;
-                if let Some(f) = self.take_raw() {
-                    return Ok(Some(f));
-                }
+                return Ok(self.take_raw());
             } else {
                 self.mft.ProcessInput(0, &sample, 0)?;
             }
@@ -381,16 +416,17 @@ impl Decoder {
                     pEvents: std::mem::ManuallyDrop::new(None),
                 };
                 let mut status = 0u32;
-                match self
+                let result = self
                     .mft
-                    .ProcessOutput(0, std::slice::from_mut(&mut out), &mut status)
-                {
+                    .ProcessOutput(0, std::slice::from_mut(&mut out), &mut status);
+                let sample = out.pSample.take();
+                out.pEvents.take();
+                match result {
                     Ok(()) => {
-                        let Some(sample) = out.pSample.take() else {
-                            let _ = out.pEvents.take();
+                        let Some(sample) = sample else {
                             continue;
                         };
-                        let _ = out.pEvents.take();
+
                         let buf = sample.ConvertToContiguousBuffer()?;
                         let mut ptr = std::ptr::null_mut();
                         let mut len = 0u32;
@@ -478,6 +514,7 @@ impl Drop for Decoder {
         unsafe {
             if let Some(p) = &self.pump {
                 p.stopping.store(true, Ordering::Relaxed);
+                p.cb.lock().unwrap().take();
             }
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             if let Ok(sh) = self.mft.cast::<IMFShutdown>() {

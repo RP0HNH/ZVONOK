@@ -222,13 +222,90 @@ pub mod node {
         pub reply: oneshot::Sender<Result<ResponseBody, ProtoError>>,
     }
 
+    #[derive(Default, Clone, Copy)]
+    pub struct Health {
+        pub samples: u64,
+        pub missed: u64,
+        pub consecutive: u8,
+        pub rtt: Option<f32>,
+        pub jitter: f32,
+        probing: bool,
+        relay: Option<u8>,
+    }
+    impl Health {
+        fn record(&mut self, time: Option<f32>) {
+            self.samples += 1;
+            self.probing = false;
+            if let Some(ms) = time {
+                if let Some(prev) = self.rtt {
+                    self.jitter += ((ms - prev).abs() - self.jitter) / 8.;
+                }
+                self.rtt = Some(ms);
+                self.consecutive = 0;
+            } else {
+                self.missed += 1;
+                self.consecutive = self.consecutive.saturating_add(1);
+            }
+        }
+    }
+
     #[derive(Clone)]
     pub struct PeerHandle {
         pub tx: mpsc::Sender<Vec<u8>>,
         pub addr: std::net::SocketAddr,
         pub public_key: [u8; 32],
         pub media: Option<Arc<overlay::MediaBridge>>,
+        fast: mpsc::Sender<Vec<u8>>,
+        binary: Arc<std::sync::atomic::AtomicBool>,
+        pointer: tokio::sync::watch::Sender<Vec<u8>>,
+        positions: Arc<Mutex<Positions>>,
+        health: Arc<Mutex<Health>>,
         retire: Arc<tokio::sync::Notify>,
+    }
+
+    impl PeerHandle {
+        pub fn enable_motion(&self, enabled: bool) {
+            self.binary.store(enabled, Ordering::Relaxed);
+        }
+        pub fn clear_motion(&self) {
+            self.positions.lock().latest = None;
+        }
+        pub fn take_motion(&self) -> Option<(String, protocol::InputEvent)> {
+            self.positions.lock().latest.take()
+        }
+        fn on_motion(&self, packet: &[u8]) {
+            if packet.len() != 32 || !packet.starts_with(MOVE) {
+                return;
+            }
+            let n = u64::from_le_bytes(packet[4..12].try_into().unwrap());
+            let mut slot = self.positions.lock();
+            if n <= slot.watermark {
+                return;
+            }
+            slot.watermark = n;
+            let sid = uuid::Uuid::from_slice(&packet[12..28]).unwrap().to_string();
+            let coord = |i| u16::from_le_bytes([packet[i], packet[i + 1]]) as f32 / 65535.;
+            slot.latest = Some((
+                sid,
+                protocol::InputEvent::MouseMove {
+                    x: coord(28),
+                    y: coord(30),
+                },
+            ));
+        }
+
+        pub fn relay_hint(&self) -> Option<u8> {
+            self.health.lock().relay
+        }
+        pub fn health(&self) -> Health {
+            *self.health.lock()
+        }
+        pub fn backlog(&self) -> usize {
+            self.tx.max_capacity() - self.tx.capacity()
+        }
+        pub fn retire(&self) {
+            self.retire.notify_one();
+        }
     }
 
     /// Предпочитаемый порт, при занятости — следующий свободный, затем порт ОС.
@@ -254,8 +331,24 @@ pub mod node {
     type PendingMap =
         Arc<Mutex<HashMap<(UserId, u64), oneshot::Sender<Result<ResponseBody, ProtoError>>>>>;
 
+    struct Pending<'a>(&'a PendingMap, (UserId, u64));
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            self.0.lock().remove(&self.1);
+        }
+    }
+
     type DialLocks = HashMap<UserId, std::sync::Weak<AsyncMutex<()>>>;
+    #[derive(Default)]
+    struct Positions {
+        watermark: u64,
+        latest: Option<(String, protocol::InputEvent)>,
+    }
+    const MOVE: &[u8; 4] = b"ZMV1";
+    pub type Packet = (UserId, Vec<u8>);
     pub struct Node {
+        adapter: Mutex<Option<mpsc::Sender<Packet>>>,
+        pub motion: tokio::sync::Notify,
         pub(crate) starting: AsyncMutex<()>,
         pub(crate) dialing: Mutex<DialLocks>,
         pub self_id: UserId,
@@ -269,6 +362,17 @@ pub mod node {
         pub(crate) overlay: Mutex<Option<iroh::Endpoint>>,
     }
 
+    fn priority_request(req: &Request) -> bool {
+        matches!(
+            req,
+            Request::Ping
+                | Request::ScreenStop { .. }
+                | Request::ScreenControl { .. }
+                | Request::ScreenKeyframe { .. }
+                | Request::ScreenInput { .. }
+                | Request::DesktopCancel { .. }
+        )
+    }
     impl Node {
         pub fn new(
             identity: Arc<Identity>,
@@ -277,6 +381,8 @@ pub mod node {
             disconnects_tx: mpsc::Sender<UserId>,
         ) -> Arc<Self> {
             Arc::new(Node {
+                adapter: Mutex::new(None),
+                motion: Default::default(),
                 starting: AsyncMutex::new(()),
                 dialing: Mutex::new(HashMap::new()),
                 self_id: identity.user_id(),
@@ -291,14 +397,75 @@ pub mod node {
             })
         }
 
+        pub fn attach_adapter(&self) -> mpsc::Receiver<Packet> {
+            let (tx, rx) = mpsc::channel(64);
+            *self.adapter.lock() = Some(tx);
+            rx
+        }
+
+        // Separate framing outside JSON, still inside the authenticated Noise channel.
+        pub fn send_ip(&self, peer: UserId, network: [u8; 16], packet: &[u8]) -> bool {
+            if !(28..=1500).contains(&packet.len()) {
+                return false;
+            }
+            let Some(route) = self.route(peer) else {
+                return false;
+            };
+            if route.tx.capacity() < 24 {
+                return false;
+            }
+            route
+                .tx
+                .try_send([b"ZIP1".as_slice(), &network, packet].concat())
+                .is_ok()
+        }
+
+        pub fn note_hello(&self, id: UserId, relay: Option<u8>) {
+            if let Some(route) = self.route(id) {
+                route.health.lock().relay = relay.filter(|tag| *tag < 4);
+            }
+        }
+
+        /// Three unanswered application probes retire exactly this channel.
+        pub async fn probe(&self, id: UserId) -> Option<Health> {
+            let route = self.route(id)?;
+            {
+                let mut h = route.health.lock();
+                if h.probing {
+                    return None;
+                }
+                h.probing = true;
+            }
+            let start = std::time::Instant::now();
+            let reply = self
+                .request(id, Request::Ping, std::time::Duration::from_secs(2))
+                .await;
+            if !self.route(id)?.tx.same_channel(&route.tx) {
+                return None;
+            }
+            let mut h = route.health.lock();
+            h.record(
+                matches!(reply, Ok(ResponseBody::Pong { .. }))
+                    .then(|| start.elapsed().as_secs_f32() * 1000.),
+            );
+            if h.consecutive >= 3 {
+                route.retire();
+            }
+            Some(*h)
+        }
+
         pub async fn listen(self: &Arc<Self>, port: u16) -> Result<u16> {
             let listener = bind_with_fallback(port).await?;
             let actual = listener.local_addr()?.port();
             let node = self.clone();
             tokio::spawn(async move {
+                let handshakes = Arc::new(tokio::sync::Semaphore::new(32));
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
+                            let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+                                continue;
+                            };
                             let node = node.clone();
                             tokio::spawn(async move {
                                 match tokio::time::timeout(
@@ -307,7 +474,10 @@ pub mod node {
                                 )
                                 .await
                                 {
-                                    Ok(Ok(ch)) => node.serve_channel(ch, None).await,
+                                    Ok(Ok(ch)) => {
+                                        drop(permit);
+                                        node.serve_channel(ch, None).await
+                                    }
                                     Err(_) => (),
                                     Ok(Err(e)) => {
                                         tracing::warn!("входящее соединение отклонено: {e:#}")
@@ -360,13 +530,18 @@ pub mod node {
         ) {
             let peer = ch.peer_id;
             let ch = Arc::new(ch);
-            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(1024);
+            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(48);
+            let (fast, mut priority) = mpsc::channel::<Vec<u8>>(128);
+            let (pointer, mut moves) = tokio::sync::watch::channel(Vec::new());
             let retire = Arc::new(tokio::sync::Notify::new());
             if peer == self.self_id {
                 return;
             }
             {
                 let mut peers = self.peers.lock();
+                if peers.len() >= 128 && !peers.contains_key(&peer) {
+                    return;
+                }
                 // При одновременном соединении обе стороны выбирают один канал.
                 if let Some(existing) = peers.get(&peer) {
                     let prefer_existing = if existing.media.is_some() != ch.media.is_some() {
@@ -385,6 +560,11 @@ pub mod node {
                 if let Some(previous) = peers.insert(
                     peer,
                     PeerHandle {
+                        fast: fast.clone(),
+                        pointer,
+                        binary: Default::default(),
+                        positions: Default::default(),
+                        health: Default::default(),
                         retire: retire.clone(),
                         tx: out_tx.clone(),
                         addr: ch.peer_addr,
@@ -399,23 +579,52 @@ pub mod node {
                 let _ = tx.send(());
             }
             if let Some(media) = &ch.media {
-                media.start();
+                media.start(Arc::downgrade(&self), peer);
             }
             let writer = {
                 let ch = ch.clone();
+                let failure = retire.clone();
                 tokio::spawn(async move {
-                    while let Some(msg) = out_rx.recv().await {
+                    loop {
+                        let msg = tokio::select! {
+                            biased;
+                            Some(bytes)=priority.recv()=>bytes,
+                            Ok(())=moves.changed()=>{
+                                let bytes=moves.borrow_and_update().clone();
+                                if bytes.is_empty(){continue}
+                                bytes
+                            }
+                            Some(bytes)=out_rx.recv()=>bytes,
+                            else=>break,
+                        };
                         if ch.send_msg(&msg).await.is_err() {
+                            failure.notify_one();
                             break;
                         }
                     }
                 })
             };
+            let processing = Arc::new(tokio::sync::Semaphore::new(96));
             loop {
                 let msg = tokio::select! {
                     _=retire.notified()=>break,
                     msg=ch.recv_msg()=>match msg {Ok(m)=>m,Err(_)=>break}
                 };
+                if msg.starts_with(MOVE) {
+                    if let Some(p) = self.route(peer).filter(|p| p.tx.same_channel(&out_tx)) {
+                        p.on_motion(&msg);
+                        self.motion.notify_one();
+                    }
+                    continue;
+                }
+                if msg.starts_with(b"ZIP1") {
+                    if (48..=1520).contains(&msg.len()) {
+                        if let Some(adapter) = self.adapter.lock().as_ref() {
+                            let _ = adapter.try_send((peer, msg));
+                        }
+                    }
+                    continue;
+                }
                 let wire: Wire = match serde_json::from_slice(&msg) {
                     Ok(w) => w,
                     Err(e) => {
@@ -433,6 +642,19 @@ pub mod node {
                         let _ = self.events_tx.send((peer, e)).await;
                     }
                     Wire::Request(env) => {
+                        let Ok(permit) = processing.clone().try_acquire_owned() else {
+                            break;
+                        };
+                        if matches!(env.request, Request::ScreenInput { .. }) {
+                            if let Some(p) = self.route(peer) {
+                                let mut slot = p.positions.lock();
+                                if env.req_id > slot.watermark {
+                                    slot.watermark = env.req_id;
+                                    slot.latest = None;
+                                }
+                            }
+                        }
+                        let urgent = priority_request(&env.request);
                         let req_id = env.req_id;
                         let (tx, rx) = oneshot::channel();
                         let req = IncomingRequest {
@@ -443,8 +665,9 @@ pub mod node {
                         if self.requests_tx.send(req).await.is_err() {
                             break;
                         }
-                        let out_tx = out_tx.clone();
+                        let out_tx = if urgent { fast.clone() } else { out_tx.clone() };
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let result =
                                 match tokio::time::timeout(std::time::Duration::from_secs(30), rx)
                                     .await
@@ -478,6 +701,21 @@ pub mod node {
             let _ = self.disconnects_tx.send(peer).await;
         }
 
+        pub(crate) fn motion_datagram(
+            &self,
+            peer: UserId,
+            bridge: &Arc<overlay::MediaBridge>,
+            payload: &[u8],
+        ) {
+            if let Some(route) = self
+                .route(peer)
+                .filter(|p| p.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, bridge)))
+            {
+                route.on_motion(payload);
+                self.motion.notify_one();
+            }
+        }
+
         // Preserve key-down / key-up order without scheduling competing RPC tasks.
         pub fn queue_input(
             &self,
@@ -486,14 +724,43 @@ pub mod node {
             events: Vec<protocol::InputEvent>,
         ) -> bool {
             let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+            let Some(handle) = self.route(peer) else {
+                return false;
+            };
+            if handle.binary.load(Ordering::Relaxed) {
+                if let ([protocol::InputEvent::MouseMove { x, y }], Ok(sid)) =
+                    (events.as_slice(), uuid::Uuid::parse_str(&session_id))
+                {
+                    let mut packet = Vec::with_capacity(32);
+                    packet.extend(MOVE);
+                    packet.extend(req_id.to_le_bytes());
+                    packet.extend(sid.as_bytes());
+                    for t in [x, y] {
+                        packet.extend(((t.clamp(0., 1.) * 65535.).round() as u16).to_le_bytes());
+                    }
+                    if let Some(m) = &handle.media {
+                        m.send_motion(packet);
+                    } else {
+                        handle.pointer.send_replace(packet);
+                    }
+                    return true;
+                }
+                if handle.media.is_none() {
+                    handle.pointer.send_replace(Vec::new());
+                }
+            }
             let request = Request::ScreenInput { session_id, events };
             let Ok(bytes) = serde_json::to_vec(&Wire::Request(Envelope { req_id, request })) else {
                 return false;
             };
-            self.peers
-                .lock()
-                .get(&peer)
-                .is_some_and(|handle| handle.tx.try_send(bytes).is_ok())
+            self.peers.lock().get(&peer).is_some_and(|handle| {
+                if handle.fast.try_send(bytes).is_ok() {
+                    true
+                } else {
+                    handle.retire();
+                    false
+                }
+            })
         }
 
         pub async fn request(
@@ -503,6 +770,7 @@ pub mod node {
             timeout: std::time::Duration,
         ) -> Result<ResponseBody> {
             let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+            let urgent = priority_request(&request);
             let env = Envelope { req_id, request };
             let bytes = serde_json::to_vec(&Wire::Request(env))?;
             let (tx, rx) = oneshot::channel();
@@ -513,18 +781,18 @@ pub mod node {
                 .cloned()
                 .ok_or_else(|| anyhow!("узел не подключён"))?;
             self.pending.lock().insert((peer, req_id), tx);
+            let _guard = Pending(&self.pending, (peer, req_id));
+            let queue = if urgent { &handle.fast } else { &handle.tx };
             if !matches!(
-                tokio::time::timeout(timeout, handle.tx.send(bytes)).await,
+                tokio::time::timeout(timeout, queue.send(bytes)).await,
                 Ok(Ok(()))
             ) {
-                self.pending.lock().remove(&(peer, req_id));
                 bail!("соединение закрыто");
             }
             match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(Ok(body))) => Ok(body),
                 Ok(Ok(Err(e))) => bail!("{} ({:?})", e.message, e.code),
                 _ => {
-                    self.pending.lock().remove(&(peer, req_id));
                     bail!("таймаут запроса")
                 }
             }

@@ -30,9 +30,22 @@ pub fn pack(
     key: bool,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
+    pack_flags(
+        cipher, ssrc, frame_idx, frag_idx, frag_count, key as u8, payload,
+    )
+}
+pub fn pack_flags(
+    cipher: &VoiceCipher,
+    ssrc: u32,
+    frame_idx: u32,
+    frag_idx: u16,
+    frag_count: u16,
+    flags: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
     let mut header = [0u8; 16];
     header[..3].copy_from_slice(&VIDEO_MAGIC);
-    header[3] = key as u8;
+    header[3] = flags;
     header[4..8].copy_from_slice(&ssrc.to_le_bytes());
     header[8..10].copy_from_slice(&frag_idx.to_le_bytes());
     header[10..14].copy_from_slice(&frame_idx.to_le_bytes());
@@ -71,13 +84,37 @@ struct Partial {
 #[derive(Default)]
 pub struct Reassembly {
     frames: HashMap<u32, Partial>,
+    last: Option<u32>,
+    lost: u64,
+    gap: bool,
 }
 
 impl Reassembly {
     /// Возвращает собранный кадр; просроченные сборки отбрасываются.
     pub fn push(&mut self, f: Frag) -> Option<(u32, bool, Vec<u8>)> {
-        self.frames
-            .retain(|_, p| p.first.elapsed() < Duration::from_millis(250));
+        if !(1..=4096).contains(&f.frag_count)
+            || f.frag_idx >= f.frag_count
+            || f.data.len() > MAX_FRAGMENT
+        {
+            return None;
+        }
+        if self
+            .last
+            .is_some_and(|last| (f.frame_idx.wrapping_sub(last) as i32) <= 0)
+        {
+            return None;
+        }
+        if !self.frames.contains_key(&f.frame_idx) {
+            let before = self.frames.len();
+            self.frames
+                .retain(|_, p| p.first.elapsed() < Duration::from_millis(250));
+            self.gap |= self.frames.len() < before;
+            if self.frames.len() >= 6 {
+                let oldest = *self.frames.iter().min_by_key(|(_, p)| p.first).unwrap().0;
+                self.frames.remove(&oldest);
+                self.gap = true;
+            }
+        }
         let entry = self.frames.entry(f.frame_idx).or_insert_with(|| Partial {
             count: f.frag_count,
             key: f.key,
@@ -88,13 +125,30 @@ impl Reassembly {
         if entry.count != f.frag_count {
             return None;
         }
+        entry.key |= f.key;
         if entry.parts[f.frag_idx as usize].is_none() {
             entry.parts[f.frag_idx as usize] = Some(f.data);
             entry.got += 1;
         }
         if entry.got == entry.count {
             let p = self.frames.remove(&f.frame_idx).unwrap();
-            let mut data = Vec::new();
+            if let Some(last) = self.last.replace(f.frame_idx) {
+                let missing = f.frame_idx.wrapping_sub(last) - 1;
+                self.lost += missing as u64;
+                self.gap |= missing > 0;
+            } else if self
+                .frames
+                .keys()
+                .any(|i| (f.frame_idx.wrapping_sub(*i) as i32) > 0)
+            {
+                self.gap = true;
+            }
+            if p.key {
+                self.gap = false
+            }
+            self.frames
+                .retain(|i, _| (i.wrapping_sub(f.frame_idx) as i32) > 0);
+            let mut data = Vec::with_capacity(p.count as usize * MAX_FRAGMENT);
             for part in p.parts.into_iter().flatten() {
                 data.extend_from_slice(&part);
             }
@@ -104,11 +158,17 @@ impl Reassembly {
         }
     }
 
+    pub fn lost(&self) -> u64 {
+        self.lost
+    }
+
     /// Есть кадр, который ждёт недостающие фрагменты дольше 80 мс.
     pub fn needs_keyframe(&self) -> bool {
-        self.frames
-            .values()
-            .any(|p| p.got < p.count && p.first.elapsed() > Duration::from_millis(80))
+        self.gap
+            || self
+                .frames
+                .values()
+                .any(|p| p.got < p.count && p.first.elapsed() > Duration::from_millis(80))
     }
 }
 
@@ -219,6 +279,39 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(90));
         assert!(r2.needs_keyframe());
+    }
+
+    #[test]
+    fn key_flag_survives_fragment_reordering() {
+        let mut r = Reassembly::default();
+        for i in [2, 1, 0] {
+            let result = r.push(Frag {
+                frame_idx: 5,
+                frag_count: 3,
+                frag_idx: i,
+                key: i == 0,
+                data: vec![0],
+            });
+            if i == 0 {
+                assert!(result.unwrap().1);
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_duplicate_and_late_frame_do_not_inflate_loss() {
+        let mut r = Reassembly::default();
+        for index in [u32::MAX, 0, 0, u32::MAX, 2, 1] {
+            r.push(Frag {
+                frame_idx: index,
+                frag_idx: 0,
+                frag_count: 1,
+                key: false,
+                data: vec![0],
+            });
+        }
+        assert_eq!(r.lost(), 1);
+        assert!(r.needs_keyframe());
     }
 
     #[test]

@@ -75,8 +75,11 @@ pub(super) async fn handle_request(core: &Arc<Mutex<Core>>, req: IncomingRequest
         let mut c = core.lock();
         // An incoming TCP socket's source port is ephemeral, not a listen port.
         process_request(&mut c, peer, env.request).map(|(body, events)| {
+            let invalidate = !events.is_empty() || !matches!(body, ResponseBody::Pong { .. });
             dispatch_events(&mut c, events);
-            c.repaint();
+            if invalidate {
+                c.repaint();
+            }
             body
         })
     };
@@ -95,6 +98,7 @@ pub(super) fn process_request(
     }
     match request {
         Request::Hello {
+            relay,
             protocol_version,
             profile,
             ..
@@ -108,6 +112,7 @@ pub(super) fn process_request(
                     common::PROTOCOL_VERSION
                 )));
             }
+            c.node.note_hello(peer, relay);
             h.remember_profile(&profile)
                 .map_err(|e| Error::Internal(e.to_string()))?;
             if let Some(f) = c.friends.iter_mut().find(|f| f.profile.user_id == peer) {
@@ -139,8 +144,12 @@ pub(super) fn process_request(
                         event,
                     }),
             );
+            if c.friends.iter().any(|f| f.profile.user_id == peer) {
+                c.remember_relay(peer, relay);
+            }
             Ok((
                 ResponseBody::Hello {
+                    relay: c.node.home_tag(),
                     protocol_version: common::PROTOCOL_VERSION,
                     profile: c.self_profile(),
                 },
@@ -223,11 +232,16 @@ pub(super) fn process_request(
             name,
         } => h.rename_chat(peer, op_id, chat_id, name),
         Request::InviteToChat { chat_id, user_id } => h.invite_to_chat(peer, chat_id, user_id),
+        Request::VirtualNetwork { id, action } => {
+            virtual_net::receive(c, peer, id, action)?;
+            Ok((ResponseBody::Accepted, vec![]))
+        }
         Request::FriendRequest { profile } => h.friend_request(peer, profile),
         Request::FriendResponse { .. } | Request::Block { .. } => Err(Error::Forbidden),
         Request::FriendRemove => {
             c.friends.retain(|f| f.profile.user_id != peer);
             let result = h.friend_remove(peer)?;
+            virtual_net::forget(c, peer);
             screen_session::disconnect(c, peer);
             Ok((result, vec![]))
         }
@@ -295,11 +309,13 @@ pub(super) fn process_request(
             Ok((ResponseBody::Accepted, vec![]))
         }
         Request::ScreenAnswer {
+            sound,
+            hevc,
             session_id,
             accept,
             udp_port,
         } => {
-            screen_session::answer_received(c, peer, &session_id, accept, udp_port);
+            screen_session::answer_received(c, peer, &session_id, accept, udp_port, hevc, sound);
             Ok((ResponseBody::Accepted, vec![]))
         }
         Request::ScreenStop { session_id } => {
@@ -307,11 +323,15 @@ pub(super) fn process_request(
             Ok((ResponseBody::Accepted, vec![]))
         }
         Request::ScreenControl {
+            motion,
             session_id,
             allow,
             mouse_only,
         } => {
             screen_session::control_received(c, peer, &session_id, allow, mouse_only)?;
+            if let Some(route) = c.node.route(peer) {
+                route.enable_motion(motion && allow);
+            }
             Ok((ResponseBody::Accepted, vec![]))
         }
         Request::ScreenInput { session_id, events } => {
@@ -585,6 +605,11 @@ pub(super) fn apply_event(c: &mut Core, from: UserId, ev: Event) {
         Event::FriendRequest { profile } => {
             c.host.remember_profile(&profile).ok();
             c.remember_contact_key(profile.user_id);
+            let relay = c
+                .node
+                .route(profile.user_id)
+                .and_then(|route| route.relay_hint());
+            c.remember_relay(profile.user_id, relay);
             c.friend_requests = c.host.incoming_friend_requests();
         }
         Event::FriendAccepted { profile } => {

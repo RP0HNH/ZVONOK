@@ -8,6 +8,14 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=src/tray.cpp");
+    println!("cargo:rerun-if-changed=src/adapter.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .file("src/adapter.cpp")
+        .flag("/utf-8")
+        .compile("zvadapter");
+    println!("cargo:rustc-link-lib=iphlpapi");
+    println!("cargo:rustc-link-lib=ws2_32");
     cc::Build::new()
         .cpp(true)
         .file("src/tray.cpp")

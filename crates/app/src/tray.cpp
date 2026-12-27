@@ -23,7 +23,7 @@ static void restore() {
 }
 static LRESULT CALLBACK trayProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
     if (msg == WM_KEYDOWN && w == 'V' && GetFocus()==hwnd && (GetKeyState(VK_CONTROL)&0x8000) &&
-        !(l & (1L<<30)) && IsClipboardFormatAvailable(CF_HDROP)) {
+        !(l & (1L<<30)) && (IsClipboardFormatAvailable(CF_HDROP)||IsClipboardFormatAvailable(CF_DIB))) {
         filePaste=true;
     }
     if (msg == WM_KILLFOCUS) filePaste=false;

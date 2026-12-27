@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 common.workspace = true
+uuid.workspace = true
 protocol.workspace = true
 crypto.workspace = true
 tokio.workspace = true

@@ -13,12 +13,90 @@ use tempfile::TempDir;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 const CHUNK: usize = 256 * 1024;
+const MAX_BITMAP: u64 = 40 * 1024 * 1024;
+
+// Rebuild a canonical BITMAPINFOHEADER. No palettes, offsets, executable
+// metadata, arbitrary compression or uninitialised row padding cross the wire.
+fn bitmap(dib: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        (40..=MAX_BITMAP as usize).contains(&dib.len()),
+        "Размер изображения"
+    );
+    let field = |i: usize| i32::from_le_bytes(dib[i..i + 4].try_into().unwrap());
+    let (width, height) = (field(4), field(8));
+    let bits = u16::from_le_bytes([dib[14], dib[15]]);
+    ensure!(
+        field(0) == 40
+            && (1..=8192).contains(&width)
+            && (1..=8192).contains(&height.unsigned_abs())
+            && dib[12..14] == [1, 0]
+            && matches!(bits, 24 | 32)
+            && field(16) == 0
+            && field(32) == 0,
+        "Требуется несжатое изображение RGB 24/32"
+    );
+    let row = width as usize * (bits as usize / 8);
+    let stride = row.next_multiple_of(4);
+    let size = stride * height.unsigned_abs() as usize;
+    ensure!(40 + size <= dib.len(), "Неполное изображение");
+    let mut out = vec![0; 40 + size];
+    out[..16].copy_from_slice(&dib[..16]);
+    out[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+    for (to, from) in out[40..]
+        .chunks_exact_mut(stride)
+        .zip(dib[40..].chunks_exact(stride))
+    {
+        to[..row].copy_from_slice(&from[..row]);
+    }
+    Ok(out)
+}
+
 const MAX_TEXT: u64 = 4 * 1024 * 1024;
 type Shared = Arc<Mutex<Core>>;
 pub(crate) type HostSlot = Arc<Mutex<Option<Transfer>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub enabled: bool,
+    pub text: bool,
+    pub images: bool,
+    pub files: bool,
+    pub send: bool,
+    pub receive: bool,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            text: true,
+            images: true,
+            files: true,
+            send: true,
+            receive: true,
+        }
+    }
+}
+impl Policy {
+    fn check(self, sending: bool, meta: Option<&ClipMeta>) -> Result<()> {
+        let direction = if sending { self.send } else { self.receive };
+        let format = match meta {
+            Some(ClipMeta::Text(_)) => self.text,
+            Some(ClipMeta::Bitmap(_)) => self.images,
+            Some(ClipMeta::Files(_)) => self.files,
+            None => self.text || self.images || self.files,
+        };
+        ensure!(
+            self.enabled && direction && format,
+            "Передача запрещена настройками буфера"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct State {
+    pub cancelled: bool,
     pub progress: Option<u8>,
     // Explorer reads the files after Ctrl+V. Keep them alive across session end.
     files: Option<(u32, TempDir)>,
@@ -37,6 +115,10 @@ enum Stream {
 }
 fn total(meta: &ClipMeta) -> Result<u64> {
     match meta {
+        ClipMeta::Bitmap(n) => {
+            ensure!((40..=MAX_BITMAP).contains(n), "Изображение до 40 МБ");
+            Ok(*n)
+        }
         ClipMeta::Text(n) => {
             ensure!((1..=MAX_TEXT).contains(n), "Текст до 4 МБ");
             Ok(*n)
@@ -136,6 +218,7 @@ impl Source {
     }
 }
 struct Sink {
+    image: bool,
     seq: u32,
     text: Vec<u8>,
     writers: VecDeque<(File, u64)>,
@@ -148,6 +231,7 @@ impl Sink {
     fn new(meta: ClipMeta, seq: u32, cache: PathBuf) -> Result<Self> {
         let len = total(&meta)?;
         let mut sink = Self {
+            image: matches!(meta, ClipMeta::Bitmap(_)),
             seq,
             text: vec![],
             writers: VecDeque::new(),
@@ -215,6 +299,9 @@ impl Sink {
             if let Some((_, old)) = c.clipboard.files.replace((sequence(), dir)) {
                 c.clipboard.retired.push((Instant::now(), old));
             }
+        } else if self.image {
+            raw::set(formats::CF_DIB, &bitmap(&self.text)?)
+                .map_err(|_| anyhow!("Ошибка записи изображения"))?;
         } else {
             let text = String::from_utf8(self.text)?;
             ensure!(!text.contains('\0'), "Ошибка текста");
@@ -242,9 +329,24 @@ fn source(seq: u32) -> Result<Source> {
         drop(guard);
         return Source::files(paths.into_iter().map(PathBuf::from).collect());
     }
+    if raw::is_format_avail(formats::CF_DIB) && !raw::is_format_avail(formats::CF_UNICODETEXT) {
+        ensure!(
+            raw::size(formats::CF_DIB).is_some_and(|s| s.get() <= MAX_BITMAP as usize),
+            "Изображение до 40 МБ"
+        );
+        let mut bytes = Vec::new();
+        raw::get_vec(formats::CF_DIB, &mut bytes)
+            .map_err(|_| anyhow!("Ошибка чтения изображения"))?;
+        drop(guard);
+        let data = bitmap(&bytes)?;
+        return Source::new(
+            ClipMeta::Bitmap(data.len() as u64),
+            Box::new(std::io::Cursor::new(data)),
+        );
+    }
     ensure!(
         raw::size(formats::CF_UNICODETEXT).is_some_and(|s| s.get() <= 2 * MAX_TEXT as usize + 2),
-        "Выберите текст или файлы"
+        "Выберите текст, изображение или файлы"
     );
     let mut bytes = Vec::new();
     raw::get_string(&mut bytes).map_err(|_| anyhow!("Не удалось прочитать текст"))?;
@@ -281,10 +383,14 @@ fn serve(
     id: String,
     op: ClipOp,
 ) -> Result<ResponseBody> {
-    let (slot, dir) = {
+    let (slot, dir, policy) = {
         let c = shared.lock();
         let h = host(&c, peer, session).ok_or_else(|| anyhow!("Нет доступа"))?;
-        (h.clipboard.clone(), c.data_dir.join("cache"))
+        (
+            h.clipboard.clone(),
+            c.data_dir.join("cache"),
+            c.settings.clip_policy,
+        )
     };
     let mut slot_guard = slot.try_lock().ok_or_else(|| anyhow!("Буфер занят"))?;
     let slot_guard = &mut *slot_guard;
@@ -299,6 +405,7 @@ fn serve(
     ensure!(uuid::Uuid::parse_str(&id).is_ok(), "Номер передачи");
     match op {
         ClipOp::Copy => {
+            policy.check(true, None)?;
             let window = focus();
             ensure!(window != 0, "Нет активного окна");
             let seq = sequence();
@@ -320,6 +427,7 @@ fn serve(
             drop(active()?);
             let src = source(changed)?;
             let meta = src.meta.clone();
+            active()?.settings.clip_policy.check(true, Some(&meta))?;
             *slot_guard = Some(Transfer {
                 id,
                 last: Instant::now(),
@@ -329,6 +437,7 @@ fn serve(
             return Ok(ResponseBody::Clipboard(meta));
         }
         ClipOp::Begin(meta) => {
+            policy.check(false, Some(&meta))?;
             let window = focus();
             let sink = Sink::new(meta, sequence(), dir)?;
             *slot_guard = Some(Transfer {
@@ -407,7 +516,7 @@ fn viewer(c: &Core, session: &str) -> Option<UserId> {
 }
 pub(super) fn start(core: &Shared, session: String, copy: bool, sequence: u32) {
     let shared = core.clone();
-    let (node, peer, cache) = {
+    let (node, peer, cache, policy) = {
         let mut c = shared.lock();
         let Some(peer) = viewer(&c, &session) else {
             return;
@@ -416,8 +525,14 @@ pub(super) fn start(core: &Shared, session: String, copy: bool, sequence: u32) {
             c.toast("Дождитесь передачи буфера", ToastKind::Info);
             return;
         }
+        c.clipboard.cancelled = false;
         c.clipboard.progress = Some(0);
-        (c.node.clone(), peer, c.data_dir.join("cache"))
+        (
+            c.node.clone(),
+            peer,
+            c.data_dir.join("cache"),
+            c.settings.clip_policy,
+        )
     };
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -435,16 +550,22 @@ pub(super) fn start(core: &Shared, session: String, copy: bool, sequence: u32) {
         };
         let progress = |offset: u64, len: u64| -> Result<()> {
             let mut c = shared.lock();
+            ensure!(
+                !c.clipboard.cancelled && policy == c.settings.clip_policy,
+                "Передача отменена"
+            );
             ensure!(viewer(&c, &session) == Some(peer), "Управление завершено");
             c.clipboard.progress = Some((offset * 100 / len.max(1)) as u8);
             Ok(())
         };
         let run = || -> Result<()> {
+            policy.check(!copy, None)?;
             progress(0, 1)?;
             if copy {
                 let ResponseBody::Clipboard(meta) = request(ClipOp::Copy)? else {
                     bail!("Нет данных")
                 };
+                policy.check(false, Some(&meta))?;
                 let mut sink = Sink::new(meta, sequence, cache)?;
                 while sink.offset < sink.len {
                     progress(sink.offset, sink.len)?;
@@ -456,10 +577,16 @@ pub(super) fn start(core: &Shared, session: String, copy: bool, sequence: u32) {
                 }
                 request(ClipOp::Finish)?;
                 let mut c = shared.lock();
+                ensure!(
+                    !c.clipboard.cancelled && policy == c.settings.clip_policy,
+                    "Передача отменена"
+                );
                 ensure!(viewer(&c, &session) == Some(peer), "Сеанс завершён");
                 sink.publish(&mut c)?;
             } else {
                 let mut src = source(sequence)?;
+                policy.check(true, Some(&src.meta))?;
+                progress(0, 1)?;
                 request(ClipOp::Begin(src.meta.clone()))?;
                 while src.offset < src.len {
                     progress(src.offset, src.len)?;
@@ -559,4 +686,33 @@ mod tests {
         assert_eq!(sink.text, data);
         assert!(sink.write(0, B64.encode(data)).is_err());
     }
+}
+
+#[test]
+fn validate_clipboard_bitmap() {
+    let mut data = [0u8; 44];
+    data[0] = 40;
+    data[4] = 1;
+    data[8] = 1;
+    data[12] = 1;
+    data[14] = 24;
+    data[40..].copy_from_slice(&[1, 2, 3, 255]);
+    assert_eq!(&bitmap(&data).unwrap()[40..], &[1, 2, 3, 0]);
+    assert!(bitmap(&data[..43]).is_err());
+    data[16] = 1;
+    assert!(bitmap(&data).is_err());
+}
+
+#[test]
+fn format_and_direction_are_independent() {
+    let mut p = Policy {
+        send: false,
+        files: false,
+        ..Default::default()
+    };
+    assert!(p.check(true, None).is_err());
+    assert!(p.check(false, Some(&ClipMeta::Text(1))).is_ok());
+    assert!(p.check(false, Some(&ClipMeta::Files(vec![]))).is_err());
+    p.enabled = false;
+    assert!(p.check(false, Some(&ClipMeta::Bitmap(128))).is_err());
 }

@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adapter;
 mod core;
 mod datadir;
 mod md;
@@ -75,6 +76,11 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--adapter") => return adapter::worker(false),
+        Some("--test-adapter") => return adapter::worker(true),
+        _ => {}
+    }
     #[cfg(feature = "shots")]
     {
         let args: Vec<String> = std::env::args().collect();

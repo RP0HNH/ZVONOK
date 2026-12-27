@@ -12,6 +12,7 @@ use messaging::{client_refs, EventTarget, Host, OutEvent};
 use network::node::{IncomingRequest, Node};
 use parking_lot::Mutex;
 use protocol::*;
+pub mod virtual_net;
 mod voice;
 use voice::{decode_key, end_call};
 mod history;
@@ -74,6 +75,9 @@ impl Default for TerminalEffects {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub clip_policy: clipboard::Policy,
+    pub video: screen_session::Video,
+    pub network: Option<virtual_net::Config>,
     pub desktop_passwords: [String; 3],
     pub login: String,
     pub avatar_b64: String,
@@ -116,6 +120,7 @@ pub struct Settings {
     pub relay_url: String,
     pub relay_only: bool,
     pub contact_keys: HashMap<String, String>,
+    pub contact_relays: HashMap<String, u8>,
     pub file_rate_kbps: u32,
     pub panel_side: String,
     pub panel_width: f32,
@@ -132,6 +137,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            clip_policy: Default::default(),
+            video: Default::default(),
+            network: None,
             desktop_passwords: Default::default(),
             login: String::new(),
             avatar_b64: String::new(),
@@ -172,6 +180,7 @@ impl Default for Settings {
             relay_url: String::new(),
             relay_only: false,
             contact_keys: HashMap::new(),
+            contact_relays: HashMap::new(),
             file_rate_kbps: 0,
             panel_side: "left".into(),
             panel_width: 230.0,
@@ -355,6 +364,8 @@ pub struct SessionReg {
 pub enum Cmd {
     Connect(String),
     EnableInternet,
+    Adapter(virtual_net::Command),
+    Diagnose,
     CreateChat {
         name: String,
         invitees: Vec<UserId>,
@@ -482,6 +493,7 @@ pub enum Cmd {
 }
 
 pub struct Core {
+    pub adapter: virtual_net::State,
     pub identity: Arc<Identity>,
     pub storage: Storage,
     pub host: Host,
@@ -622,7 +634,12 @@ impl Core {
             .filter(|p| self.settings.discovery && p.last_seen.elapsed().as_secs() < 12)
             .map(|p| SocketAddr::new(p.addr.ip(), p.tcp_port))
             .or_else(|| self.addr_book.get(&id).copied());
-        network::vlan::Destination { id, lan, key }
+        network::vlan::Destination {
+            id,
+            lan,
+            key,
+            relay: self.settings.contact_relays.get(&hex).copied(),
+        }
     }
 
     fn resolve_virtual(&self, addr: &str) -> Result<(UserId, Option<[u8; 32]>)> {
@@ -649,6 +666,14 @@ impl Core {
         dest.key
             .map(|key| network::overlay::contact_code(&key))
             .or_else(|| dest.lan.map(|addr| addr.to_string()))
+    }
+
+    fn remember_relay(&mut self, peer: UserId, relay: Option<u8>) {
+        if let Some(tag) = relay.filter(|tag| *tag < 4) {
+            if self.settings.contact_relays.insert(peer.to_hex(), tag) != Some(tag) {
+                self.save_settings();
+            }
+        }
     }
 
     pub fn remember_contact_key(&mut self, user: UserId) {
@@ -774,11 +799,22 @@ impl Backend {
                 })
                 .unwrap();
         }
+        let motion_node = core.lock().node.clone();
         let core_task = core.clone();
         rt.spawn(async move {
+            let mut feedback=tokio::time::interval(std::time::Duration::from_millis(150));
+            feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 tokio::select! {
+                    _=motion_node.motion.notified()=>{
+                        let mut c=core_task.lock();
+                        if let Some(peer)=c.screen_host.as_ref().and_then(|h|h.controller){
+                            if let Some((id,event))=motion_node.route(peer).and_then(|p|p.take_motion()){
+                                let _=screen_session::input_received(&mut c,peer,&id,&[event]);
+                            }
+                        }
+                    }
                     Some(req) = requests_rx.recv() => handle_request(&core_task, req).await,
                     Some((from, ev)) = events_rx.recv() => {
                         let mut c = core_task.lock();
@@ -804,6 +840,7 @@ impl Backend {
                             tokio::spawn(async move{handle_cmd(&shared,cmd).await; shared.lock().sync_timer();});
                         }else{handle_cmd(&core_task,cmd).await; core_task.lock().sync_timer();}
                     },
+                    _ = feedback.tick() => {screen_session::feedback(&core_task.lock());}
                     _ = tick.tick() => {
                         periodic(&core_task);
                     }
@@ -1073,6 +1110,7 @@ fn periodic(core: &Arc<Mutex<Core>>) {
     voice::ensure_voice_routes(&mut c);
     desktop::tick(&mut c);
     clipboard::expire(&mut c);
+    virtual_net::refresh(&mut c);
     screen_session::periodic(&mut c);
     let before = (c.discovered.len(), c.toasts.len());
     // истечение обнаружения и уведомлений
@@ -1193,17 +1231,27 @@ fn periodic(core: &Arc<Mutex<Core>>) {
                         .unwrap_or_else(|| network::overlay::contact_code(&p.public_key))
                 })
                 .unwrap_or(addr);
-            let _ = node
+            if let Ok(ResponseBody::Hello {
+                relay,
+                profile: remote,
+                ..
+            }) = node
                 .request(
                     uid,
                     Request::Hello {
+                        relay: node.home_tag(),
                         protocol_version: common::PROTOCOL_VERSION,
                         app_version: common::APP_VERSION.into(),
                         profile,
                     },
                     std::time::Duration::from_secs(5),
                 )
-                .await;
+                .await
+            {
+                if remote.user_id == uid {
+                    core2.lock().remember_relay(uid, relay);
+                }
+            }
             for cid in chats_to_refresh {
                 let after_deletion = core2
                     .lock()
@@ -1260,15 +1308,18 @@ fn periodic(core: &Arc<Mutex<Core>>) {
         let node = c.node.clone();
         let core2 = core.clone();
         tokio::spawn(async move {
-            let t = std::time::Instant::now();
-            if node
-                .request(peer, Request::Ping, std::time::Duration::from_secs(2))
-                .await
-                .is_ok()
-            {
-                let rtt = t.elapsed().as_secs_f32() * 1000.0;
+            if let Some(report) = node.probe(peer).await {
                 let mut c = core2.lock();
-                c.rtt.insert(peer, rtt);
+                if report.consecutive == 0 {
+                    if let Some(ms) = report.rtt {
+                        c.rtt.insert(peer, ms);
+                    }
+                    if let Some(f) = c.friends.iter_mut().find(|f| f.profile.user_id == peer) {
+                        f.online = true;
+                    }
+                } else {
+                    c.rtt.remove(&peer);
+                }
             }
         });
     }
@@ -1356,6 +1407,7 @@ pub fn build_core(
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
     let core = Arc::new(Mutex::new(Core {
+        adapter: Default::default(),
         identity: identity.clone(),
         storage,
         host,

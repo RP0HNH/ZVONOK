@@ -34,6 +34,7 @@ mod pipeline_tests {
                 return;
             }
         };
+        cap.accelerate(640, 360);
         let frame = match cap.frame(1000) {
             Ok(Some(f)) => f,
             Ok(None) => {
@@ -46,28 +47,15 @@ mod pipeline_tests {
             }
         };
         let (w, h) = (640usize, 360usize);
-        let captured = convert::downscale_bgra(&frame.bgra, frame.width, frame.height, w, h);
-        // Захваченный кадр может быть однородным (заблокированный сеанс) —
-        // тогда проверяем пару кодер-декодер на синтетическом градиенте.
-        let complexity: u64 = captured
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(4096)
-            .map(|p| p[0] as u64)
-            .sum();
-        let bgra = if complexity > 0 && captured.iter().any(|&b| b != captured[0]) {
-            captured
+        let (nv12, bgra) = if let Some(nv12) = frame.nv12 {
+            eprintln!("D3D11 Video Processor NV12");
+            assert_eq!(nv12.len(), w * h * 3 / 2);
+            let bgra = convert::nv12_to_bgra(&nv12, w, h, w, h);
+            (nv12, bgra)
         } else {
-            (0..w * h)
-                .flat_map(|p| {
-                    let x = (p % w) as u8;
-                    let y = (p / w) as u8;
-                    [x, y, x ^ y, 255]
-                })
-                .collect()
+            let bgra = convert::downscale_bgra(&frame.bgra, frame.width, frame.height, w, h);
+            (convert::bgra_to_nv12(&bgra, w, h), bgra)
         };
-        let nv12 = convert::bgra_to_nv12(&bgra, w, h);
         let (tx, rx) = crossbeam_channel::bounded(256);
         let enc = encode::Encoder::open(
             encode::EncoderConfig {
@@ -84,7 +72,7 @@ mod pipeline_tests {
         let mut got_key = false;
         for i in 0..40 {
             if let Err(e) = enc.submit(&nv12, i == 0) {
-                eprintln!("submit {i}: {e:#}");
+                panic!("submit {i}: {e:#}");
             }
             while let Ok(p) = rx.try_recv() {
                 got_key |= p.key;
@@ -100,7 +88,11 @@ mod pipeline_tests {
             eprintln!("ошибка кодировщика: {e}");
         }
         assert!(got_key, "должен быть ключевой кадр");
-        assert!(!packets.is_empty());
+        assert!(
+            packets.len() >= 10,
+            "Поток остановился после {} пакетов",
+            packets.len()
+        );
         let mut mean_diff = 0u64;
         for i in 1..bgra.len() / 4 {
             mean_diff += (bgra[i * 4] as i64 - bgra[(i - 1) * 4] as i64).unsigned_abs();
@@ -143,7 +135,7 @@ mod pipeline_tests {
             }
             eprintln!("Source Reader: кадров {decoded}");
         }
-        assert!(decoded > 0, "декодер должен вернуть кадры");
+        assert!(decoded >= 5, "декодер должен вернуть кадры");
         eprintln!("пакетов: {}, декодировано: {decoded}", packets.len());
     }
 }

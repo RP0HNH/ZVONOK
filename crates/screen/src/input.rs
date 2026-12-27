@@ -69,6 +69,7 @@ fn sync_input_desktop(force: bool) {
 
 pub struct Injector {
     bounds: (i32, i32, i32, i32),
+    virtual_rect: Option<(i32, i32, i32, i32)>,
     held_keys: HashSet<u16>,
     held_buttons: HashSet<u8>,
     last_error: u32,
@@ -78,10 +79,25 @@ impl Injector {
     pub fn new(bounds: (i32, i32, i32, i32)) -> Self {
         Self {
             bounds,
+            virtual_rect: None,
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
             last_error: 0,
         }
+    }
+
+    pub fn desktop(bounds: (i32, i32, i32, i32)) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut injector = Self::new(bounds);
+        unsafe {
+            injector.virtual_rect = Some((
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            ));
+        }
+        injector
     }
 
     /// Код GetLastError последней отклонённой пачки (0 — отказа не было).
@@ -90,20 +106,27 @@ impl Injector {
     }
 
     fn mouse_position(&self, x: f32, y: f32) -> INPUT {
-        // DXGI capture selects the primary monitor. Target the pixel centre,
-        // including both extreme edges of a scaled view.
-        fn absolute(t: f32, length: i32) -> i32 {
-            let size = i64::from(length.max(1));
-            let pixel = ((t.clamp(0., 1.) * size as f32) as i64).min(size - 1);
-            (((pixel * 2 + 1) * 32768) / size).min(65535) as i32
+        let (left, top, right, bottom) = self.bounds;
+        let (vx, vy, vw, vh) = self
+            .virtual_rect
+            .unwrap_or((left, top, right - left, bottom - top));
+        fn absolute(t: f32, start: i32, end: i32, origin: i32, size: i32) -> i32 {
+            let extent = (end - start).max(1);
+            let pixel = (t.clamp(0., 1.) * extent as f32) as i32;
+            let position = i64::from(start - origin + pixel.min(extent - 1));
+            ((position * 2 + 1) * 32768 / i64::from(size.max(1))).clamp(0, 65535) as i32
+        }
+        let mut flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        if self.virtual_rect.is_some() {
+            flags |= windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_VIRTUALDESK;
         }
         INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: absolute(x, self.bounds.2 - self.bounds.0),
-                    dy: absolute(y, self.bounds.3 - self.bounds.1),
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dx: absolute(x, left, right, vx, vw),
+                    dy: absolute(y, top, bottom, vy, vh),
+                    dwFlags: flags,
                     ..Default::default()
                 },
             },
@@ -178,7 +201,9 @@ impl Injector {
                             return false;
                         }
                     } else {
-                        send_mouse(&[pos]);
+                        if !send_mouse(&[pos]) {
+                            return false;
+                        }
                     }
                 }
                 InputEvent::MouseButton { button, down } => {
@@ -392,4 +417,13 @@ fn desktop_click_delivery_is_ordered_and_failure_is_reported() {
     assert!(inj.held_buttons.is_empty());
     assert!(!inj.dispatch(&events, |_| false));
     assert!(inj.held_buttons.is_empty());
+}
+
+#[test]
+fn negative_monitor_coordinates() {
+    let mut i = Injector::new((-1920, 0, 0, 1080));
+    i.virtual_rect = Some((-1920, 0, 3840, 1080));
+    let p = unsafe { i.mouse_position(1., 0.5).Anonymous.mi };
+    assert_eq!(p.dx * 3840 / 65536, 1919);
+    assert_eq!(p.dy * 1080 / 65536, 540);
 }

@@ -1,0 +1,72 @@
+@echo off
+setlocal DisableDelayedExpansion
+chcp 65001 >nul
+set "ZV_PROBE=%~f0"
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; $s=[IO.File]::ReadAllText($env:ZV_PROBE); & ([scriptblock]::Create($s.Substring($s.IndexOf('# ZV-'+'PROBE')+10)))"
+set "RESULT=%ERRORLEVEL%"
+pause
+exit /b %RESULT%
+# ZV-PROBE
+function Test-Exchange([ipaddress]$local,[ipaddress]$remote) {
+    $udp=[Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($local,55077))
+    try {
+        $udp.Connect($remote,55077)
+        $nonce=[guid]::NewGuid().ToString('N')
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $next=0
+        $finish=60000
+        $sent=0
+        $answered=0
+        $requests=0
+        $encoding=[Text.Encoding]::ASCII
+        $pending=@{}
+        $times=@()
+        while($clock.ElapsedMilliseconds -lt $finish){
+            if($clock.ElapsedMilliseconds -ge $next){
+                $sent++
+                $key="$nonce-$sent"
+                $pending[$key]=$clock.ElapsedMilliseconds
+                $packet=$encoding.GetBytes("ZVQ-$key")
+                [void]$udp.Send($packet,$packet.Length)
+                $next=$clock.ElapsedMilliseconds+250
+            }
+            if($udp.Available){
+                $from=[Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+                try { $data=$udp.Receive([ref]$from) }
+                catch [Net.Sockets.SocketException] {
+                    if($_.Exception.ErrorCode -ne 10054){throw}
+                    if($answered -ge 5 -and $requests -gt 0){break}
+                    continue
+                }
+                if($from.Port -ne 55077 -or !$from.Address.Equals($remote) -or $data.Length -gt 40){continue}
+                $msg=$encoding.GetString($data)
+                if($msg -cmatch '^ZVQ-([0-9a-f]{32}-[0-9]{1,3})$'){
+                    $requests++
+                    $reply=$encoding.GetBytes('ZVA-'+$Matches[1])
+                    [void]$udp.Send($reply,$reply.Length)
+                } elseif($msg -cmatch '^ZVA-(.+)$' -and $pending.ContainsKey($Matches[1])){
+                    $key=$Matches[1]
+                    $times+=$clock.ElapsedMilliseconds-$pending[$key]
+                    $pending.Remove($key)
+                    $answered++
+                }
+                if($requests -gt 0 -and $answered -ge 5){$finish=[Math]::Min([long]$finish,($clock.ElapsedMilliseconds+2000))}
+            } else {Start-Sleep -Milliseconds 10}
+        }
+        if(!$answered -or !$requests){throw 'Нет двустороннего обмена. Проверьте адаптер, адрес, доступ участника и правила Windows. Повторите на обоих ПК.'}
+        $median=($times | Sort-Object)[[int][Math]::Floor($times.Count/2)]
+        Write-Host "UDP 55077 подтверждён в обе стороны. Ответов $answered из $sent. Медиана времени ответа с опросом Windows $median мс." -ForegroundColor Green
+    } finally {$udp.Dispose()}
+}
+$addresses=@(Get-NetIPAddress -InterfaceAlias 'ZVONOK Virtual Network Adapter' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -like '10.*' -and $_.PrefixLength -eq 24})
+if($addresses.Count -ne 1){throw 'Сначала включите сеть Windows в ZVONOK на обоих ПК.'}
+$local=[IPAddress]::Parse($addresses[0].IPAddress)
+Write-Host "Мой виртуальный IP $local. Запустите CheckNetwork.bat также на втором ПК."
+$inputIP=(Read-Host 'Вставьте виртуальный IPv4 второго ПК').Trim()
+$remote=[IPAddress]::Parse($inputIP)
+$a=$local.GetAddressBytes()
+$b=$remote.GetAddressBytes()
+if($inputIP -ne $remote.ToString() -or $b.Length -ne 4 -or $a[1] -lt 64 -or $a[1] -gt 239 -or ($a[0..2] -join '.') -ne ($b[0..2] -join '.') -or $b[3] -in @(0,255,$a[3]) -or ($a[3] -ne 1 -and $b[3] -ne 1)){throw 'Нужен адрес владельца или участника этой же сети ZVONOK.'}
+Write-Host 'Проверка займёт до минуты. Оставьте оба окна открытыми.'
+Test-Exchange $local $remote

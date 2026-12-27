@@ -32,6 +32,7 @@ struct Shared {
     wake: Condvar,
     out: Sender<EncodedPacket>,
     stopping: AtomicBool,
+    dropped: AtomicBool,
     pts: AtomicI64,
     cb: Mutex<Option<IMFAsyncCallback>>,
     async_mode: bool,
@@ -117,9 +118,11 @@ fn drain(st: &Shared) {
             st.mft
                 .ProcessOutput(0, std::slice::from_mut(&mut out), &mut status)
         };
+        let sample = out.pSample.take();
+        out.pEvents.take();
         match hr {
             Ok(()) => {
-                if let Some(sample) = out.pSample.take() {
+                if let Some(sample) = sample {
                     if let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() } {
                         let mut ptr = std::ptr::null_mut();
                         let mut len = 0u32;
@@ -130,11 +133,16 @@ fn drain(st: &Shared) {
                             let key = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }
                                 .unwrap_or(0)
                                 == 1;
-                            let _ = st.out.send(EncodedPacket { data, key });
+                            if st.out.try_send(EncodedPacket { data, key }).is_err() {
+                                st.dropped.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
-                let _ = out.pEvents.take();
+                // Async MFT permits one ProcessOutput per METransformHaveOutput.
+                if st.async_mode {
+                    break;
+                }
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -177,12 +185,26 @@ fn video_type(subtype: &windows::core::GUID, cfg: &EncoderConfig) -> Result<IMFM
     }
 }
 
-fn configure(mft: &IMFTransform, cfg: &EncoderConfig) -> Result<(Option<ICodecAPI>, bool)> {
+fn configure(
+    mft: &IMFTransform,
+    cfg: &EncoderConfig,
+    hevc: bool,
+) -> Result<(Option<ICodecAPI>, bool)> {
     unsafe {
-        let out = video_type(&MFVideoFormat_H264, cfg)?;
+        if let Ok(a) = mft.GetAttributes() {
+            let _ = a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+        }
+        let out = video_type(
+            if hevc {
+                &MFVideoFormat_HEVC
+            } else {
+                &MFVideoFormat_H264
+            },
+            cfg,
+        )?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
         // Baseline: без B-кадров, максимальная совместимость декодеров.
-        out.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
+        out.SetUINT32(&MF_MT_MPEG2_PROFILE, if hevc { 1 } else { 66 })?;
         mft.SetOutputType(0, &out, 0)?;
         let inp = video_type(&MFVideoFormat_NV12, cfg)?;
         mft.SetInputType(0, &inp, 0)?;
@@ -201,6 +223,7 @@ fn configure(mft: &IMFTransform, cfg: &EncoderConfig) -> Result<(Option<ICodecAP
         let attrs = mft.GetAttributes()?;
         let async_mode = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 1;
         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         Ok((codec, async_mode))
     }
 }
@@ -215,9 +238,12 @@ fn enumerate(
         let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut n = 0u32;
         MFTEnumEx(category, flags, Some(input), Some(output), &mut ptr, &mut n)?;
-        let acts: Vec<IMFActivate> = std::slice::from_raw_parts(ptr, n as usize)
-            .iter()
-            .filter_map(|a| a.clone())
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let acts: Vec<IMFActivate> = std::slice::from_raw_parts_mut(ptr, n as usize)
+            .iter_mut()
+            .filter_map(Option::take)
             .collect();
         CoTaskMemFree(Some(ptr as *const _));
         Ok(acts)
@@ -225,12 +251,16 @@ fn enumerate(
 }
 
 pub struct Encoder {
+    pub hevc: bool,
     st: Arc<Shared>,
     cfg: EncoderConfig,
 }
 
 impl Encoder {
     pub fn open(cfg: EncoderConfig, out: Sender<EncodedPacket>) -> Result<Self> {
+        Self::open_codec(cfg, out, false)
+    }
+    pub fn open_codec(cfg: EncoderConfig, out: Sender<EncodedPacket>, hevc: bool) -> Result<Self> {
         unsafe {
             MFStartup(MF_VERSION, 0)?;
         }
@@ -240,24 +270,30 @@ impl Encoder {
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: if hevc {
+                MFVideoFormat_HEVC
+            } else {
+                MFVideoFormat_H264
+            },
         };
         let mut attempts = enumerate(
             MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
             &input,
             &output,
         )
         .unwrap_or_default();
-        attempts.extend(
-            enumerate(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-                &input,
-                &output,
-            )
-            .unwrap_or_default(),
-        );
+        if !hevc {
+            attempts.extend(
+                enumerate(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                    &input,
+                    &output,
+                )
+                .unwrap_or_default(),
+            );
+        }
         let mut last_err = anyhow::anyhow!("нет доступных кодировщиков H.264");
         for act in attempts {
             let mft = match unsafe { act.ActivateObject::<IMFTransform>() } {
@@ -267,7 +303,7 @@ impl Encoder {
                     continue;
                 }
             };
-            match configure(&mft, &cfg) {
+            match configure(&mft, &cfg, hevc) {
                 Ok((codec, async_mode)) => {
                     let events = if async_mode {
                         mft.cast::<IMFMediaEventGenerator>().ok()
@@ -283,6 +319,7 @@ impl Encoder {
                         wake: Condvar::new(),
                         out,
                         stopping: AtomicBool::new(false),
+                        dropped: AtomicBool::new(false),
                         pts: AtomicI64::new(0),
                         cb: Mutex::new(None),
                         async_mode,
@@ -300,7 +337,7 @@ impl Encoder {
                                 .BeginGetEvent(Some(&cb), None)?;
                         }
                     }
-                    return Ok(Self { st, cfg });
+                    return Ok(Self { st, cfg, hevc });
                 }
                 Err(e) => {
                     last_err = e;
@@ -308,15 +345,27 @@ impl Encoder {
                 }
             }
         }
+        unsafe {
+            let _ = MFShutdown();
+        }
         Err(last_err)
     }
 
+    pub fn set_bitrate(&self, rate: u32) -> bool {
+        self.st.codec.as_ref().is_some_and(|codec| unsafe {
+            codec
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(rate))
+                .is_ok()
+        })
+    }
     pub fn last_error(&self) -> Option<String> {
         self.st.error.lock().unwrap().clone()
     }
 
     pub fn name(&self) -> &'static str {
-        if self.st.async_mode {
+        if self.hevc {
+            "аппаратный HEVC"
+        } else if self.st.async_mode {
             "аппаратный H.264 (async MFT)"
         } else {
             "программный H.264 (sync MFT)"
@@ -347,7 +396,7 @@ impl Encoder {
             *credits -= 1;
         }
         unsafe {
-            if force_key {
+            if force_key || st.dropped.swap(false, Ordering::Relaxed) {
                 set_codec(&st.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, false);
             }
             let buf = MFCreateMemoryBuffer(nv12.len() as u32)?;
@@ -372,7 +421,10 @@ impl Encoder {
     }
 
     pub fn stop(&self) {
-        self.st.stopping.store(true, Ordering::Relaxed);
+        if self.st.stopping.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.st.cb.lock().unwrap().take();
         unsafe {
             let _ = self
                 .st

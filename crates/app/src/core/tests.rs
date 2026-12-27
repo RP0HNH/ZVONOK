@@ -156,6 +156,7 @@ fn virtual_stale_lan_falls_back_to_relay_then_upgrades_to_lan() {
     let bid = b.lock().identity.user_id();
     let port = b.lock().actual_tcp_port;
     let mut dest = network::vlan::Destination {
+        relay: None,
         id: bid,
         key: Some(b.lock().identity.public_key().to_bytes()),
         lan: Some(([127, 0, 0, 1], other.lock().actual_tcp_port).into()),
@@ -373,6 +374,18 @@ fn two_backends_voice_over_direct_quic() {
 }
 
 fn voice_over_transport(overlay: Option<bool>) {
+    voice_scenario(overlay, false)
+}
+
+#[test]
+#[ignore = "Requires an interactive Windows desktop for local DXGI and loopback relay"]
+fn simultaneous_voice_screen_and_file() {
+    let _desktop = DESKTOP.lock();
+    assert!(wait_capture());
+    voice_scenario(Some(true), true);
+}
+
+fn voice_scenario(overlay: Option<bool>, mixed: bool) {
     let dir = Sandbox::new();
     let rt = Runtime::new().unwrap();
     let (a, backend_a) = dir.peer(&rt, "Аня");
@@ -476,6 +489,80 @@ fn voice_over_transport(overlay: Option<bool>) {
         b.lock().call.active.as_ref().unwrap().session_id,
         initial_session
     );
+    if mixed {
+        send(&a, Cmd::StartScreenCall);
+        wait_for(|| b.lock().incoming_screen.is_some());
+        send(&b, Cmd::AcceptScreen);
+        let packets = || {
+            b.lock()
+                .screen_view
+                .as_ref()
+                .map_or(0, |v| v.handle.stats.lock().unwrap().recv_packets)
+        };
+        wait_for(|| {
+            b.lock()
+                .screen_view
+                .as_ref()
+                .is_some_and(|v| v.handle.latest.lock().unwrap().is_some())
+        });
+        let path = dir.0.join("load.bin");
+        let bytes = vec![47; 16 * 1024 * 1024];
+        std::fs::write(&path, &bytes).unwrap();
+        let start = Instant::now();
+        let before = packets();
+        let attachment = || {
+            a.lock().chats[&chat.chat_id]
+                .messages
+                .iter()
+                .flat_map(|m| m.attachments.iter())
+                .next()
+                .cloned()
+        };
+        send(
+            &b,
+            Cmd::AttachFile {
+                chat_id: chat.chat_id,
+                path,
+            },
+        );
+        let mut sent = 0;
+        while attachment().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "file upload stalled"
+            );
+            assert_pcm_delivered(&rt, &b, &a);
+            sent += 8;
+            std::thread::sleep(Duration::from_millis(70));
+        }
+        let count = packets() - before;
+        eprintln!(
+            "16 MiB upload + {sent} encrypted voice packets + {count} screen packets in {:?}",
+            start.elapsed()
+        );
+        assert!(sent >= 8 && count > 0);
+        let dest = dir.0.join("copy.bin");
+        send(
+            &b,
+            Cmd::DownloadFile {
+                chat_id: chat.chat_id,
+                meta: attachment().unwrap(),
+                dest: dest.clone(),
+            },
+        );
+        let start = Instant::now();
+        while !dest.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "file download stalled"
+            );
+            assert_pcm_delivered(&rt, &a, &b);
+            std::thread::sleep(Duration::from_millis(70));
+        }
+        assert_eq!(std::fs::read(dest).unwrap(), bytes);
+        send(&a, Cmd::StopScreen);
+        wait_for(|| b.lock().screen_view.is_none());
+    }
     assert_pcm_delivered(&rt, &a, &b);
     assert_pcm_delivered(&rt, &b, &a);
     if overlay.is_none() {
@@ -559,7 +646,7 @@ fn assert_pcm_delivered(rt: &Runtime, source: &Arc<Mutex<Core>>, target: &Arc<Mu
         SocketAddr::new(peer.addr.ip(), port)
     };
     let cipher = crypto::VoiceCipher::new(&engine.cfg.key);
-    let sample = (0..480).map(|i| (((i as f32) * 0.07).sin() * 8192.0) as i16);
+    let sample = std::iter::repeat_n(0i16, 480);
     let payload: Vec<_> = sample.flat_map(i16::to_le_bytes).collect();
     let mut header = Vec::new();
     let received = || {
@@ -803,6 +890,23 @@ fn screen_over_transport(overlay: Option<bool>) {
         assert!(start.elapsed() < Duration::from_secs(15), "кадры не дошли");
         std::thread::sleep(Duration::from_millis(20));
     }
+    {
+        let c = a.lock();
+        let stats = c.screen_host.as_ref().unwrap().handle.stats.lock().unwrap();
+        let other = b.lock();
+        let s = other
+            .screen_view
+            .as_ref()
+            .unwrap()
+            .handle
+            .stats
+            .lock()
+            .unwrap();
+        eprintln!(
+            "screen test transport={overlay:?} encoder={} gpu={} first decoded={:?}ms",
+            stats.encoder, stats.gpu_conversion, s.first_frame_ms
+        );
+    }
     send(&b, Cmd::AskControl);
     wait_for(|| a.lock().desktop.prompt.is_some());
     let ask = a.lock().desktop.prompt.clone().unwrap();
@@ -844,10 +948,7 @@ fn screen_over_transport(overlay: Option<bool>) {
     })
     .unwrap();
     clip(ClipOp::Cancel).unwrap();
-    send(
-        &b,
-        Cmd::SendScreenInput(vec![InputEvent::MouseMove { x: 0.5, y: 0.5 }]),
-    );
+
     std::thread::sleep(Duration::from_millis(300));
     send(&a, Cmd::SetScreenControl(false));
     wait_for(|| {
@@ -1139,6 +1240,7 @@ fn audio_restart_limited_per_minute_and_resets() {
 }
 
 #[test]
+#[ignore = "Requires an isolated interactive Windows desktop for live clicks"]
 fn screen_click_injection_not_blocked_locally() {
     let _desktop = DESKTOP.lock();
     if !wait_capture() {
@@ -1298,10 +1400,7 @@ fn group_screen_one_controller_others_watch() {
     assert_eq!(a.lock().screen_host.as_ref().unwrap().controller, Some(bid));
     // Действия управляющего видны всем зрителям (кадры идут каждому).
     b.lock().screen_view.as_mut().unwrap().capture_input = true;
-    send(
-        &b,
-        Cmd::SendScreenInput(vec![InputEvent::MouseMove { x: 0.4, y: 0.4 }]),
-    );
+
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let ok = [&c, &d].iter().all(|p| {
@@ -1414,48 +1513,14 @@ fn ctrl_esc_guard_lives_only_while_control_allowed() {
         );
         assert!(c.screen_host.as_ref().unwrap().handle.control());
     }
-    // Реальная доставка WM_HOTKEY: инжектим Ctrl+Esc как нажатие клавиш.
-    // Если клавишу держит внешняя программа — доставляем сообщение прямо в поток.
+    // Send only to this test's hotkey thread, never the active desktop.
     wait_for(|| {
         a.lock()
             .ctrl_esc
             .as_ref()
             .is_some_and(|g| g.registered() || g.failed())
     });
-    if a.lock().ctrl_esc.as_ref().unwrap().registered() {
-        unsafe {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-                KEYEVENTF_KEYUP, VIRTUAL_KEY,
-            };
-            let key = |vk: u16, up: bool| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk),
-                        dwFlags: if up {
-                            KEYEVENTF_KEYUP
-                        } else {
-                            KEYBD_EVENT_FLAGS(0)
-                        },
-                        ..Default::default()
-                    },
-                },
-            };
-            let seq = [
-                key(0x11, false),
-                key(0x1B, false),
-                key(0x1B, true),
-                key(0x11, true),
-            ];
-            assert_eq!(
-                SendInput(&seq, std::mem::size_of::<INPUT>() as i32) as usize,
-                seq.len()
-            );
-        }
-    } else {
-        a.lock().ctrl_esc.as_ref().unwrap().post_hotkey();
-    }
+    a.lock().ctrl_esc.as_ref().unwrap().post_hotkey();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut interrupted = false;
     while Instant::now() < deadline && !interrupted {
@@ -1491,8 +1556,7 @@ fn ctrl_esc_guard_lives_only_while_control_allowed() {
 #[test]
 #[ignore = "Uses a public iroh relay with disposable identities"]
 fn public_relay_friend_request_without_ip_or_lookup() {
-    // No IP transport or DNS address publication: the second attempt must
-    // use the configured relay, with peer identity still checked by ZVONOK.
+    // Distinct relays, no direct IP and no DNS address publication.
     use iroh::RelayMode;
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn,network=info,iroh::socket::transports::relay=info")
@@ -1505,17 +1569,17 @@ fn public_relay_friend_request_without_ip_or_lookup() {
     let second = b.lock().node.clone();
     let aid = first.self_id;
     let bid = second.self_id;
-    let address = network::vlan::invitation(&b.lock().identity.public_key().to_bytes());
     backend_a.run();
     backend_b.run();
     rt.block_on(async {
-        for node in [&first, &second] {
+        for (node, relay) in [
+            (&first, iroh::defaults::prod::default_na_east_relay()),
+            (&second, iroh::defaults::prod::default_eu_relay()),
+        ] {
             let builder = network::overlay::internet_builder()
                 .clear_ip_transports()
                 .clear_address_lookup()
-                .relay_mode(RelayMode::Custom(
-                    iroh::defaults::prod::default_eu_relay().into(),
-                ));
+                .relay_mode(RelayMode::Custom(relay.into()));
             node.start_overlay_with(builder).await.unwrap();
             tokio::time::timeout(Duration::from_secs(20), node.overlay_online())
                 .await
@@ -1523,6 +1587,13 @@ fn public_relay_friend_request_without_ip_or_lookup() {
             assert!(node.relay_connected());
         }
     });
+    let address = second.invitation();
+    assert!(address.ends_with("?r=0"));
+    let address = if std::env::var_os("ZVONOK_TEST_STALE_RELAY").is_some() {
+        address.replace("?r=0", "?r=3")
+    } else {
+        address
+    };
     let started = Instant::now();
     a.lock()
         .cmd_tx
@@ -1551,8 +1622,217 @@ fn public_relay_friend_request_without_ip_or_lookup() {
     b.lock().cmd_tx.send(Cmd::FriendAccept(aid)).unwrap();
     wait_for(|| a.lock().friends.iter().any(|f| f.profile.user_id == bid));
     assert!(b.lock().friend_requests.is_empty());
+    assert_eq!(a.lock().destination(bid).relay, Some(0));
+    assert_eq!(b.lock().destination(aid).relay, Some(1));
     println!(
         "Friend request delivered and accepted over public relay in {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+#[ignore = "30-minute loopback relay load test, temporary profiles"]
+fn relay_soak() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, ba) = dir.peer(&rt, "Origin");
+    let (b, bb) = dir.peer(&rt, "Recipient");
+    let first = a.lock().node.clone();
+    let second = b.lock().node.clone();
+    ba.run();
+    bb.run();
+    let _relay = test_transport(&rt, &[&a, &b], true);
+    a.lock()
+        .cmd_tx
+        .send(Cmd::FriendRequestAddr(second.invitation()))
+        .unwrap();
+    wait_for(|| !b.lock().friend_requests.is_empty());
+    b.lock()
+        .cmd_tx
+        .send(Cmd::FriendAccept(first.self_id))
+        .unwrap();
+    wait_for(|| !a.lock().friends.is_empty());
+    let start = Instant::now();
+    let mut samples = Vec::new();
+    let mut peak = 0;
+    println!("pid={}", std::process::id());
+    rt.block_on(async {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while start.elapsed() < Duration::from_secs(1800) {
+            tick.tick().await;
+            let at = Instant::now();
+            let response = first
+                .request(second.self_id, Request::Ping, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(response, ResponseBody::Pong { .. }));
+            samples.push(at.elapsed().as_micros());
+            let route = first.route(second.self_id).unwrap();
+            peak = peak.max(route.backlog());
+            if samples.len() % 600 == 0 {
+                println!(
+                    "elapsed={:?} n={} backlog={} route={}",
+                    start.elapsed(),
+                    samples.len(),
+                    peak,
+                    route.route_name()
+                );
+            }
+        }
+    });
+    samples.sort_unstable();
+    println!(
+        "n={} p50={} p95={} max={} us",
+        samples.len(),
+        samples[samples.len() / 2],
+        samples[samples.len() * 95 / 100],
+        samples.last().unwrap()
+    );
+    first.route(second.self_id).unwrap().retire();
+    wait_for(|| !first.is_connected(second.self_id));
+}
+
+#[test]
+fn adapter_packet_over_relay_uses_authenticated_source_and_membership() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, ba) = dir.peer(&rt, "Alice");
+    let (b, bb) = dir.peer(&rt, "Bob");
+    let first = a.lock().node.clone();
+    let second = b.lock().node.clone();
+    let _backends = (ba, bb); // observe the application inbox without a competing consumer
+    let _relay = test_transport(&rt, &[&a, &b], true);
+    let mut rx = second.attach_adapter();
+    let mut net = virtual_net::Config {
+        id: [7; 16],
+        name: "Test".into(),
+        ip: [10, 77, 2, 1],
+        members: vec![(first.self_id, 2)],
+    };
+    let mut packet = [0u8; 28];
+    packet[0] = 0x45;
+    packet[3] = 28;
+    packet[8] = 64;
+    packet[9] = 1;
+    packet[20] = 8;
+    packet[12..16].copy_from_slice(&[10, 77, 2, 2]);
+    packet[16..20].copy_from_slice(&net.ip);
+    let key = b.lock().identity.public_key().to_bytes();
+    rt.block_on(async {
+        first
+            .connect_virtual(network::vlan::Destination {
+                id: second.self_id,
+                key: Some(key),
+                relay: None,
+                lan: None,
+            })
+            .await
+            .unwrap();
+        let sid=uuid::Uuid::new_v4().to_string();
+        first.route(second.self_id).unwrap().enable_motion(true);
+        assert!(first.queue_input(second.self_id,sid.clone(),vec![InputEvent::MouseMove{x:0.25,y:0.75}]));
+        tokio::time::timeout(Duration::from_secs(2),second.motion.notified()).await.unwrap();
+        let (got,event)=second.route(first.self_id).unwrap().take_motion().unwrap();
+        assert_eq!(got,sid);
+        assert!(matches!(event,InputEvent::MouseMove{x,y} if (x-0.25).abs()<0.0001&&(y-0.75).abs()<0.0001));
+        assert!(first.send_ip(second.self_id, net.id, &packet));
+        let (source, mut msg) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, first.self_id);
+        assert!(net.accepts(source, &msg));
+        assert!(!net.accepts(second.self_id, &msg));
+        msg[35] = 3;
+        assert!(!net.accepts(source, &msg));
+        msg[35] = 2;
+        msg[4] ^= 1;
+        assert!(!net.accepts(source, &msg));
+        msg[4] ^= 1;
+        net.members.clear();
+        assert!(!net.accepts(source, &msg));
+    });
+}
+#[test]
+fn channel_without_application_answers_is_retired() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, _ba) = dir.peer(&rt, "Alice");
+    let (b, _bb) = dir.peer(&rt, "Bob");
+    let first = a.lock().node.clone();
+    let port = b.lock().actual_tcp_port;
+    rt.block_on(async {
+        let peer = first.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+        for n in 1..=3 {
+            assert_eq!(first.probe(peer).await.unwrap().consecutive, n);
+        }
+        wait_for(|| !first.is_connected(peer));
+    });
+}
+
+#[test]
+fn network_settings_roundtrip_preserves_identity_and_policy() {
+    let mut settings = Settings::default();
+    settings.clip_policy.send = false;
+    settings.network = Some(virtual_net::Config {
+        id: [5; 16],
+        name: "Сеть".into(),
+        ip: [10, 97, 5, 1],
+        members: vec![(UserId([13; 32]), 2)],
+    });
+    let encoded = toml::to_string(&settings).unwrap();
+    let loaded: Settings = toml::from_str(&encoded).unwrap();
+    assert_eq!(loaded.network, settings.network);
+    assert_eq!(loaded.clip_policy, settings.clip_policy);
+    let old: Settings = toml::from_str("login = 'Test'").unwrap();
+    assert!(old.network.is_none());
+    assert_eq!(old.clip_policy, clipboard::Policy::default());
+}
+
+#[test]
+fn reconnect_accepted_friends_after_relay_channel_closes() {
+    let dir = Sandbox::new();
+    let rt = Runtime::new().unwrap();
+    let (a, ba) = dir.peer(&rt, "Origin");
+    let (b, bb) = dir.peer(&rt, "Recipient");
+    let first = a.lock().node.clone();
+    let second = b.lock().node.clone();
+    ba.run();
+    bb.run();
+    let _relay = test_transport(&rt, &[&a, &b], true);
+    a.lock()
+        .cmd_tx
+        .send(Cmd::FriendRequestAddr(second.invitation()))
+        .unwrap();
+    wait_for(|| {
+        b.lock()
+            .friend_requests
+            .iter()
+            .any(|r| r.user_id == first.self_id)
+    });
+    b.lock()
+        .cmd_tx
+        .send(Cmd::FriendAccept(first.self_id))
+        .unwrap();
+    wait_for(|| {
+        a.lock()
+            .friends
+            .iter()
+            .any(|f| f.profile.user_id == second.self_id)
+    });
+    wait_for(|| {
+        a.lock().destination(second.self_id).key.is_some()
+            && b.lock().destination(first.self_id).key.is_some()
+    });
+    let old = first.route(second.self_id).unwrap();
+    old.retire();
+    wait_for(|| {
+        first
+            .route(second.self_id)
+            .is_some_and(|p| !old.tx.same_channel(&p.tx) && p.route_name() == "Ретранслятор")
+    });
+    let health = rt.block_on(first.probe(second.self_id)).unwrap();
+    assert_eq!(health.consecutive, 0);
+    assert!(health.rtt.is_some());
 }

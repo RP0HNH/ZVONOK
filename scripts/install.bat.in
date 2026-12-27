@@ -1,0 +1,152 @@
+@echo off
+setlocal DisableDelayedExpansion
+chcp 65001 >nul
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
+set "ZV_SETUP=%~f0"
+set "ZV_QUIET=0"
+if /i "%~1"=="/quiet" set "ZV_QUIET=1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; $s=[IO.File]::ReadAllText($env:ZV_SETUP); & ([scriptblock]::Create($s.Substring($s.IndexOf('# ZV-'+'SCRIPT')+11)))"
+set "ZV_EXIT=%ERRORLEVEL%"
+if "%ZV_QUIET%"=="0" pause
+exit /b %ZV_EXIT%
+# ZV-SCRIPT
+$remove = @REMOVE@
+$quiet = $env:ZV_QUIET -eq '1'
+$root = [IO.Path]::GetDirectoryName($env:ZV_SETUP)
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\ZVONOK'
+$profilePath = Join-Path $env:APPDATA 'ZVONOK'
+$exe = Join-Path $dest 'ZVONOK.exe'
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$files = @('ZVONOK.exe','LICENSE.txt','README.txt','THIRD_PARTY_LICENSES.txt')
+$extras = @('wintun.dll','WINTUN-LICENSE.txt')
+$arch = if ($env:PROCESSOR_ARCHITEW6432) {$env:PROCESSOR_ARCHITEW6432} else {$env:PROCESSOR_ARCHITECTURE}
+if ($arch -ne 'AMD64' -or [Environment]::OSVersion.Version.Build -lt 10240) {throw 'Нужна Windows 10 или 11 x64.'}
+function Confirm-Choice([string]$title,[bool]$default){
+    if($quiet){return $default}
+    $hint=if($default){'[Д/н]'}else{'[д/Н]'}
+    $answer=Read-Host "$title $hint"
+    if(!$answer){return $default}
+    return $answer -match '^(д|да|y|yes|1)$'
+}
+function Assert-PlainPath($path){
+    if((Test-Path -LiteralPath $path) -and ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        throw "Для безопасности пропущена ссылка $path"
+    }
+}
+function Assert-Digest($path,$hash){
+    if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash){throw "Неверная контрольная сумма $path"}
+}
+Write-Host 'ZVONOK 0.3.0 • Windows x64' -ForegroundColor Cyan
+Write-Host $dest
+Assert-PlainPath $dest
+if(Get-Process -Name ZVONOK -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $exe}){
+    throw 'Выйдите из ZVONOK через трей и повторите операцию.'
+}
+$links=@()
+if(!$quiet){
+    $shell=New-Object -ComObject WScript.Shell
+    foreach($location in 'Programs','DesktopDirectory'){
+        $folder=[Environment]::GetFolderPath($location)
+        if($folder){$links+=Join-Path $folder 'ZVONOK.lnk'}
+    }
+}
+if($remove){
+    if(!$quiet -and !(Confirm-Choice 'Удалить приложение и его ярлыки?' $false)){return}
+    foreach($link in $links){
+        if([IO.File]::Exists($link) -and $shell.CreateShortcut($link).TargetPath -eq $exe){Remove-Item -LiteralPath $link}
+    }
+    if(!$quiet){
+        $value=Get-ItemPropertyValue -Path $run -Name 'ZVONOK' -ErrorAction SilentlyContinue
+        if($value -and $value.StartsWith(('"' + $exe + '" '),[StringComparison]::OrdinalIgnoreCase)){
+            Remove-ItemProperty -Path $run -Name 'ZVONOK'
+        }
+    }
+    foreach($name in ($files+$extras+@('Uninstall.bat'))){
+        $path=Join-Path $dest $name
+        if([IO.File]::Exists($path)){Remove-Item -LiteralPath $path -Force}
+    }
+    if([IO.Directory]::Exists($dest) -and !(Get-ChildItem -LiteralPath $dest -Force)){[IO.Directory]::Delete($dest)}
+    if(!$quiet -and [IO.Directory]::Exists($profilePath) -and (Confirm-Choice "Удалить профиль, ключи и переписку из $profilePath?" $false)){
+        Assert-PlainPath $profilePath
+        if((Read-Host 'Введите УДАЛИТЬ для безвозвратного удаления профиля') -ceq 'УДАЛИТЬ'){
+            $expected=[IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ZVONOK'))
+            if((Resolve-Path -LiteralPath $profilePath).Path -ne $expected){throw 'Проверьте путь к профилю.'}
+            if(Get-ChildItem -LiteralPath $expected -Recurse -Force -Attributes ReparsePoint){throw 'Профиль содержит ссылки. Удаление отменено.'}
+            Remove-Item -LiteralPath $expected -Recurse -Force
+        }
+    }
+    Write-Host 'Удаление завершено. Общие драйверы Windows сохранены.'
+    return
+}
+$zip=Join-Path $root 'ZVONOK-portable.zip'
+Assert-Digest $zip '@SHA256@'
+Assert-Digest (Join-Path $root 'Uninstall.bat') '@UNINSTALL@'
+if([IO.File]::Exists($exe) -and !(Confirm-Choice 'Обновить установленную версию, сохранив профиль?' $true)){return}
+$network= !$quiet -and (Confirm-Choice 'Добавить сеть Windows и проверить Wintun через UAC?' $false)
+$chosen=@()
+foreach($link in $links){if(Confirm-Choice "Создать ярлык $link ?" $true){$chosen+=$link}}
+$startup= !$quiet -and (Confirm-Choice 'Запускать вместе с Windows?' $false)
+[void][IO.Directory]::CreateDirectory($dest)
+$stage=Join-Path $dest ([guid]::NewGuid().ToString())
+[void][IO.Directory]::CreateDirectory($stage)
+$backup=Join-Path $stage 'backup'
+[void][IO.Directory]::CreateDirectory($backup)
+$changed=@()
+$keep=$false
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip,$stage)
+    $source=Join-Path $stage 'ZVONOK-portable'
+    Copy-Item -LiteralPath (Join-Path $root 'Uninstall.bat') -Destination $source
+    $files+='Uninstall.bat'
+    if($network){
+        try {
+            foreach($item in $extras){Copy-Item -LiteralPath (Join-Path $root $item) -Destination $source}
+            $driver=Join-Path $source 'wintun.dll'
+            Assert-Digest $driver 'E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE'
+            Assert-Digest (Join-Path $source 'WINTUN-LICENSE.txt') '@LICENSE@'
+            if((Get-AuthenticodeSignature -LiteralPath $driver).Status -ne 'Valid'){throw 'Не подтверждена подпись Wintun.'}
+            $files+=$extras
+        } catch {Write-Warning $_; Write-Warning 'Установка продолжится без сетевого компонента.'; $network=$false}
+    }
+    foreach($name in $files){
+        $target=Join-Path $dest $name
+        Assert-PlainPath $target
+        $new=Join-Path $source $name
+        if([IO.File]::Exists($target)){[IO.File]::Replace($new,$target,(Join-Path $backup $name))}else{[IO.File]::Move($new,$target)}
+        $changed+=$name
+    }
+    Assert-Digest $exe '@EXE@'
+} catch {
+    $errorRecord=$_
+    try {
+        foreach($name in $changed){
+            $old=Join-Path $backup $name
+            $target=Join-Path $dest $name
+            if([IO.File]::Exists($old)){[IO.File]::Replace($old,$target,(Join-Path $stage $name))}else{Remove-Item -LiteralPath $target}
+        }
+    } catch {$keep=$true; Write-Warning "Резервная копия сохранена в $backup"; throw}
+    throw $errorRecord
+} finally {
+    if(!$keep -and [IO.Path]::GetDirectoryName($stage) -eq $dest -and (Resolve-Path -LiteralPath $stage).Path -eq $stage){Remove-Item -LiteralPath $stage -Recurse -Force}
+}
+foreach($link in $chosen){
+    $shortcut=$shell.CreateShortcut($link)
+    $shortcut.TargetPath=$exe
+    $shortcut.Arguments=''
+    $shortcut.WorkingDirectory=$dest
+    $shortcut.IconLocation=$exe+',0'
+    $shortcut.Save()
+}
+if($startup){
+    if(!(Test-Path $run)){[void](New-Item -Path $run -Force)}
+    Set-ItemProperty -Path $run -Name ZVONOK -Value ('"'+$exe+'" --tray --data-dir "'+$profilePath+'"')
+}
+if($network){
+    try{
+        $test=Start-Process -FilePath $exe -ArgumentList '--test-adapter' -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        if($test.ExitCode){throw 'Проверка адаптера не пройдена.'}
+        Write-Host 'Wintun проверен. Включите адаптер в Настройки → Сеть → Сеть Windows.'
+    }catch{Write-Warning $_; Write-Warning 'Приложение доступно. Повторите запуск адаптера из настроек сети.'}
+}
+Write-Host 'ZVONOK установлен. Запустите приложение через ярлык или ZVONOK.exe.'

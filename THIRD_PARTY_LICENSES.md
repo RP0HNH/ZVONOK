@@ -1,7 +1,7 @@
 # Лицензии зависимостей ZVONOK
 
-Все зависимости статически линкуются в ZVONOK.exe; внешних DLL не требуется.
-Точные тексты лицензий — в исходниках крейтов (Cargo registry) и в Cargo.lock.
+Основное приложение работает без дополнительных DLL. Для опционального сетевого интерфейса установщик поставляет Wintun.
+Версии зависимостей зафиксированы в Cargo.lock. Условия лицензий приведены в исходниках соответствующих крейтов.
 
 | Компонент | Лицензия |
 | --- | --- |
@@ -30,11 +30,36 @@
 Windows (`C:\Windows\Fonts`) во время выполнения; при отсутствии используется
 встроенный шрифт egui (Ubuntu/DejaVu-подобные, SIL OFL / MIT).
 
-Classic Console Neue (`assets/fonts/clacon2.ttf`, добавлен пользователем 19.12.2026)
-встраивается в EXE. В архиве поставки лицензионный файл отсутствовал; автор шрифта —
-VileR (int10h.org). Перед публичным распространением сборки условия лицензии
-шрифта следует уточнить у правообладателя; для внутреннего использования
-шрифт применён по явному указанию пользователя.
+Classic Console Neue (assets/fonts/clacon2.ttf) встроен в EXE.
+Автор указывает лицензию MIT для Classic Console Neue (Classic Console v2).
+https://webdraft.hu/fonts/classic-console/
+В файле версии 2.150 указано © DeeJayy 2011–2021.
+
+MIT License
+
+Copyright © 2011–2026, deejayy.hu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 libopus и SQLite включены в EXE в виде статических библиотек, собранных из
 исходников при сборке (cmake для libopus, cc для SQLite).
+
+Опциональная Wintun 0.14.1 amd64 распространяется в установщике в исходном бинарном виде с лицензией WINTUN-LICENSE.txt. Используется публичный API. Источник https://www.wintun.net/ . Portable не включает DLL.
+
+Исходный код TailRemote не включён в сборку. Сравнение и условия распространения описаны в docs/ИССЛЕДОВАНИЕ.md.

@@ -975,16 +975,17 @@ mod tests {
             matches!(
                 sent.as_slice(),
                 [
-                    protocol::InputEvent::MouseMove { .. },
+                    protocol::InputEvent::MouseMove { x:x1,y:y1 },
                     protocol::InputEvent::MouseButton {
                         button: 1,
                         down: true
                     },
+                    protocol::InputEvent::MouseMove { x:x2,y:y2 },
                     protocol::InputEvent::MouseButton {
                         button: 1,
                         down: false
                     }
-                ]
+                ] if x1==x2 && y1==y2
             ),
             "{sent:?}"
         );

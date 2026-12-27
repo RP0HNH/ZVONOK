@@ -5,6 +5,7 @@
 //! обращений к БД, диску и сети с ожиданием; память переиспользуется.
 
 pub mod dsp;
+pub mod system;
 pub mod wasapi;
 
 use anyhow::{Context, Result};

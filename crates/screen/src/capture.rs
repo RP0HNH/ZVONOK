@@ -1,6 +1,6 @@
 //! Захват рабочего стола: DXGI Desktop Duplication — кадр берётся с GPU сразу
-//! после композиции, без опроса скриншотов. BGRA читается через staging-текстуру;
-//! конверсия в NV12 выполняется на CPU.
+//! после композиции, без опроса скриншотов. D3D11 масштабирует и преобразует кадр в NV12.
+//! При недоступности Video Processor используется CPU.
 
 use anyhow::{bail, Context, Result};
 use windows::core::Interface;
@@ -20,7 +20,32 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_FRAME_INFO,
 };
 
+use std::ffi::c_void;
+unsafe extern "C" {
+    fn zv_create_processor(
+        device: *mut c_void,
+        context: *mut c_void,
+        sw: u32,
+        sh: u32,
+        w: u32,
+        h: u32,
+    ) -> *mut c_void;
+    fn zv_free_processor(processor: *mut c_void);
+    fn zv_process(
+        processor: *mut c_void,
+        context: *mut c_void,
+        texture: *mut c_void,
+        out: *mut u8,
+    ) -> bool;
+}
+struct Processor(*mut c_void, usize);
+impl Drop for Processor {
+    fn drop(&mut self) {
+        unsafe { zv_free_processor(self.0) }
+    }
+}
 pub struct Frame {
+    pub nv12: Option<Vec<u8>>,
     pub bgra: Vec<u8>,
     pub width: usize,
     pub height: usize,
@@ -29,6 +54,8 @@ pub struct Frame {
 }
 
 pub struct Capture {
+    processor: Option<Processor>,
+    rotation: i32,
     _device: ID3D11Device,
     context: ID3D11DeviceContext,
     dup: IDXGIOutputDuplication,
@@ -45,6 +72,32 @@ unsafe impl Send for Capture {}
 impl Capture {
     /// Основной монитор (DesktopCoordinates начинаются с 0,0).
     pub fn primary() -> Result<Self> {
+        Self::open("")
+    }
+    pub fn monitors() -> Result<Vec<String>> {
+        let mut names = vec![];
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            for i in 0..32 {
+                let Ok(a) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                for j in 0..32 {
+                    let Ok(o) = a.EnumOutputs(j) else { break };
+                    let d = o.GetDesc()?;
+                    if d.AttachedToDesktop.as_bool() {
+                        names.push(
+                            String::from_utf16_lossy(&d.DeviceName)
+                                .trim_end_matches('\0')
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+    pub fn open(name: &str) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput1)> = None;
@@ -57,8 +110,12 @@ impl Capture {
                     let out1: IDXGIOutput1 = output.cast()?;
                     let desc = output.GetDesc()?;
                     if desc.AttachedToDesktop.as_bool()
-                        && desc.DesktopCoordinates.left == 0
-                        && desc.DesktopCoordinates.top == 0
+                        && if name.is_empty() {
+                            desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0
+                        } else {
+                            String::from_utf16_lossy(&desc.DeviceName).trim_end_matches('\0')
+                                == name
+                        }
                     {
                         chosen = Some((adapter.clone(), out1));
                         break;
@@ -73,9 +130,7 @@ impl Capture {
             let desc = output.GetDesc()?;
             let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as usize;
             let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as usize;
-            if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-                bail!("повёрнутые мониторы пока не поддерживаются");
-            }
+            let rotation = desc.Rotation.0;
             let mut device = None;
             let mut context = None;
             D3D11CreateDevice(
@@ -114,6 +169,8 @@ impl Capture {
             )?;
             let staging: ID3D11Texture2D = staging.context("staging-текстура")?;
             Ok(Self {
+                processor: None,
+                rotation,
                 _device: device,
                 context,
                 dup,
@@ -128,6 +185,27 @@ impl Capture {
                 ),
             })
         }
+    }
+
+    pub fn accelerate(&mut self, w: u32, h: u32) {
+        if self.rotation != DXGI_MODE_ROTATION_IDENTITY.0
+            || w > 3840
+            || h > 2160
+            || w % 2 + h % 2 != 0
+        {
+            return;
+        }
+        let p = unsafe {
+            zv_create_processor(
+                self._device.as_raw(),
+                self.context.as_raw(),
+                self.width as u32,
+                self.height as u32,
+                w,
+                h,
+            )
+        };
+        self.processor = (!p.is_null()).then_some(Processor(p, w as usize * h as usize * 3 / 2));
     }
 
     /// Ожидает новый кадр до timeout_ms; None — изменений не было.
@@ -151,11 +229,44 @@ impl Capture {
                 let tex: ID3D11Texture2D = res.cast()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
+                let (tw, th) = (desc.Width as usize, desc.Height as usize);
+                let swapped = matches!(self.rotation, 2 | 4);
+                anyhow::ensure!(
+                    (tw, th)
+                        == if swapped {
+                            (self.height, self.width)
+                        } else {
+                            (self.width, self.height)
+                        },
+                    "Изменение размера захвата"
+                );
+                let cursor = info.PointerPosition.Visible.as_bool().then_some((
+                    info.PointerPosition.Position.x,
+                    info.PointerPosition.Position.y,
+                ));
+                if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                    if let Some(p) = &self.processor {
+                        let mut out = vec![0; p.1];
+                        if zv_process(p.0, self.context.as_raw(), tex.as_raw(), out.as_mut_ptr()) {
+                            return Ok(Frame {
+                                nv12: Some(out),
+                                bgra: vec![],
+                                width: self.width,
+                                height: self.height,
+                                cursor,
+                            });
+                        }
+                        self.processor = None;
+                    }
+                }
                 let mut cur = D3D11_TEXTURE2D_DESC::default();
                 self.staging.GetDesc(&mut cur);
                 // HDR/10-bit кадр копируем в staging того же формата, иначе
                 // CopyResource между разными форматами даёт мусор/мерцание.
-                let staging = if desc.Format == cur.Format {
+                let staging = if desc.Format == cur.Format
+                    && desc.Width == cur.Width
+                    && desc.Height == cur.Height
+                {
                     self.staging.clone()
                 } else {
                     let mut d = desc;
@@ -165,7 +276,8 @@ impl Capture {
                     d.MiscFlags = 0;
                     let mut st = None;
                     self._device.CreateTexture2D(&d, None, Some(&mut st))?;
-                    st.context("staging HDR")?
+                    self.staging = st.context("staging HDR")?;
+                    self.staging.clone()
                 };
                 self.context.CopyResource(&staging, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -174,20 +286,31 @@ impl Capture {
                 let bgra = read_bgra(
                     mapped.pData as *const u8,
                     mapped.RowPitch as usize,
-                    self.width,
-                    self.height,
+                    tw,
+                    th,
                     desc.Format,
                 );
                 self.context.Unmap(&staging, 0);
-                let cursor = if info.PointerPosition.Visible.as_bool() {
-                    Some((
-                        info.PointerPosition.Position.x,
-                        info.PointerPosition.Position.y,
-                    ))
+                let bgra = if matches!(self.rotation, 2..=4) {
+                    let mut out = vec![0; bgra.len()];
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let (a, b) = match self.rotation {
+                                2 => (th - 1 - y, x),
+                                3 => (tw - 1 - x, th - 1 - y),
+                                _ => (y, tw - 1 - x),
+                            };
+                            let dst = (b * self.width + a) * 4;
+                            let src = (y * tw + x) * 4;
+                            out[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
+                        }
+                    }
+                    out
                 } else {
-                    None
+                    bgra
                 };
                 Ok(Frame {
+                    nv12: None,
                     bgra,
                     width: self.width,
                     height: self.height,

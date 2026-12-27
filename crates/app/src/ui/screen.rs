@@ -13,7 +13,7 @@ pub(super) struct Viewer {
     limit_scale: bool,
     remote_cursor: bool,
     last_position: Option<egui::Pos2>,
-    buttons: [bool; 3],
+    buttons: [bool; 5],
     keys: std::collections::BTreeSet<u16>,
 }
 
@@ -171,6 +171,13 @@ impl ZvonokApp {
                                     "{:.0} кбит/с · потерь {}",
                                     stats.kbps, stats.lost_frames
                                 ));
+                                if let Some(v) = &self.core.lock().screen_view {
+                                    use std::sync::atomic::Ordering;
+                                    let mut volume = v.handle.volume.load(Ordering::Relaxed);
+                                    if ui.add(egui::Slider::new(&mut volume, 0..=100).text("Звук ПК").suffix("%")).changed() {
+                                        v.handle.volume.store(volume, Ordering::Relaxed);
+                                    }
+                                }
                                 ui.toggle_value(&mut self.viewer.limit_scale, "До 100%")
                                     .on_hover_text("Не растягивать маленький кадр");
                                 if control_allowed {
@@ -181,8 +188,14 @@ impl ZvonokApp {
                                     });
                                     if !mouse_only{
                                         let mut shared=!self.viewer.local_clipboard;
-                                        if ui.checkbox(&mut shared,"Общий буфер").on_hover_text("Ctrl+C с удалённого ПК, Ctrl+V на удалённый ПК. Текст и файлы.").changed(){self.viewer.local_clipboard = !shared;}
-                                        if let Some(percent)=self.core.lock().clipboard.progress{ui.label(format!("{percent}%"));}
+                                        if ui.checkbox(&mut shared,"Общий буфер").on_hover_text("Ctrl+C с удалённого ПК, Ctrl+V на удалённый ПК. Текст, изображения и файлы.").changed(){self.viewer.local_clipboard = !shared;}
+                                        let mut c = self.core.lock();
+                                        if let Some(percent) = c.clipboard.progress {
+                                            ui.label(format!("{percent}%"));
+                                            if !shared || ui.button("Отменить передачу").clicked() {
+                                                c.clipboard.cancelled = true;
+                                            }
+                                        }
                                     }
                                     let mut sync = !self.viewer.remote_cursor;
                                     if ui.checkbox(&mut sync, "Синхронизация курсора").changed()
@@ -198,6 +211,9 @@ impl ZvonokApp {
             })
             .response
             .rect;
+        if stats.stalled {
+            ui.colored_label(ui.visuals().warn_fg_color, "Восстанавливаем изображение…");
+        }
         if let Some(err) = &stats.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Ошибка: {err}"));
         }
@@ -349,15 +365,13 @@ impl ZvonokApp {
                         pressed,
                         pos,
                         ..
-                    } if (button as usize) < 3 => {
+                    } if (button as usize) < 5 => {
                         let index = button as usize;
                         if (pressed && presses.contains(&pos))
                             || (!pressed && viewer.buttons[index])
                         {
                             // The host may have moved its own cursor since our last move.
-                            if pressed {
-                                viewer.last_position = None;
-                            }
+                            viewer.last_position = None;
                             move_pointer(pos, viewer, &mut events);
                             viewer.buttons[index] = pressed;
                             events.push(InputEvent::MouseButton {
@@ -557,6 +571,19 @@ fn key_vk(key: egui::Key) -> Option<u16> {
         Key::F10 => 0x79,
         Key::F11 => 0x7A,
         Key::F12 => 0x7B,
+        Key::F13 => 124,
+        Key::F14 => 125,
+        Key::F15 => 126,
+        Key::F16 => 127,
+        Key::F17 => 128,
+        Key::F18 => 129,
+        Key::F19 => 130,
+        Key::F20 => 131,
+        Key::F21 => 132,
+        Key::F22 => 133,
+        Key::F23 => 134,
+        Key::F24 => 135,
+
         _ => return None,
     })
 }

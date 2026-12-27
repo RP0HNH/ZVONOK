@@ -80,6 +80,7 @@ fn process(
         Request::Hello { profile, .. } => {
             h.remember_profile(&profile).unwrap();
             Ok(ResponseBody::Hello {
+                relay: None,
                 protocol_version: common::PROTOCOL_VERSION,
                 profile: me.clone(),
             })
@@ -182,6 +183,7 @@ async fn connect(a: &Peer, b: &Peer, port: u16) {
         .request(
             peer,
             Request::Hello {
+                relay: None,
                 protocol_version: common::PROTOCOL_VERSION,
                 app_version: "test".into(),
                 profile: ProfileInfo {

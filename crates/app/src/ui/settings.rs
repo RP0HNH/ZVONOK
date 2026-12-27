@@ -662,13 +662,20 @@ impl ZvonokApp {
                 .on_hover_text("Для первого подключения друга из любой сети")
                 .clicked()
             {
-                ui.ctx().copy_text(network::vlan::invitation(
-                    &c.identity.public_key().to_bytes(),
-                ));
                 if !c.settings.internet {
                     c.settings.internet = true;
+                    c.save_settings();
                     self.cmd(Cmd::EnableInternet);
                 }
+                if !c.node.relay_connected() && c.settings.relay_url.trim().is_empty() {
+                    c.toast(
+                        "Ждём сеть. Скопируйте приглашение после подключения ретранслятора.",
+                        ToastKind::Info,
+                    );
+                    self.cmd(Cmd::EnableInternet);
+                    return;
+                }
+                ui.ctx().copy_text(c.node.invitation());
                 c.toast("Приглашение скопировано", ToastKind::Info);
             }
         });
@@ -718,6 +725,75 @@ impl ZvonokApp {
                 });
         }
         ui.separator();
+        ui.collapsing("Сеть Windows • Wintun", |ui| {
+            windows_network(ui, &mut c)
+        });
+        ui.collapsing("Диагностика", |ui| {
+            let mut lines = vec![
+                format!(
+                    "ZVONOK {} • протокол {}",
+                    common::APP_VERSION,
+                    common::PROTOCOL_VERSION
+                ),
+                format!(
+                    "Транспорт iroh {} • связь с ретранслятором {}",
+                    if c.node.overlay_enabled() {
+                        "запущен"
+                    } else {
+                        "не запущен"
+                    },
+                    if c.node.relay_connected() {
+                        "есть"
+                    } else {
+                        "не подтверждена"
+                    }
+                ),
+                format!(
+                    "Обнаружено в LAN {} • Wintun {}",
+                    c.discovered.len(),
+                    if c.adapter.version.is_some() {
+                        "активен"
+                    } else {
+                        "не активен"
+                    }
+                ),
+            ];
+            for (i, f) in c.friends.iter().enumerate() {
+                let id = f.profile.user_id;
+                let state = if let Some(route) = c.node.route(id) {
+                    let h = route.health();
+                    let timing = match h.rtt {
+                        Some(ms) if h.consecutive == 0 => {
+                            format!("Pong • RTT {ms:.1} мс • джиттер {:.1} мс", h.jitter)
+                        }
+                        _ => "Нет свежего Pong".into(),
+                    };
+                    format!(
+                        "{} • {} • пропуски Ping {}/{} • очередь {}",
+                        route.route_name(),
+                        timing,
+                        h.missed,
+                        h.samples,
+                        route.backlog()
+                    )
+                } else if c.node.is_dialing(id) {
+                    "Идёт поиск маршрута".into()
+                } else {
+                    "Нет соединения".into()
+                };
+                ui.label(format!("{} • {state}", f.profile.login));
+                lines.push(format!("Узел {} • {state}", i + 1));
+            }
+            for line in &lines[..3] {
+                ui.weak(line);
+            }
+            if ui.button("Проверить соединение").clicked() {
+                self.cmd(Cmd::Diagnose);
+            }
+            if ui.button("Скопировать отчёт").clicked() {
+                ui.ctx().copy_text(lines.join("\n"));
+            }
+        });
         ui.label(title("Маршрут", 16.0));
         ui.weak("Автоматически   LAN → P2P → ретранслятор");
         ui.checkbox(&mut c.settings.discovery, "Автообнаружение в LAN");
@@ -886,4 +962,110 @@ fn effects_controls(ui: &mut Ui, fx: &mut TerminalEffects, lines: &mut bool) {
                 ui.end_row();
             });
     });
+}
+
+fn windows_network(ui: &mut Ui, c: &mut Core) {
+    use virtual_net::Command::*;
+    let send = |action| {
+        let _ = c.cmd_tx.send(Cmd::Adapter(action));
+    };
+    ui.weak("Только между владельцем и принятыми друзьями. Разрешены ICMP echo и UDP 55077 ↔ 55077. При запуске потребуется UAC.");
+    let installed = crate::adapter::installed();
+    if !installed {
+        ui.label("Чтобы включить адаптер, выберите «Сеть Windows» в Install.bat.");
+    }
+    if let Some(net) = &c.settings.network {
+        ui.label(&net.name);
+        let ip = std::net::Ipv4Addr::from(net.ip).to_string();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(if c.adapter.version.is_some() {
+                "Мой IP"
+            } else {
+                "Назначенный IP"
+            });
+            if ui.link(&ip).clicked() {
+                ui.ctx().copy_text(ip);
+            }
+            if c.adapter.task.is_some() {
+                if ui.button("Отключить").clicked() {
+                    send(Pause)
+                }
+            } else if installed && ui.button("Включить").clicked() {
+                send(Resume)
+            }
+            if ui.button("Выйти из сети").clicked() {
+                send(Leave)
+            }
+        });
+        ui.label(format!(
+            "Передано {} • принято {} пакетов",
+            c.adapter.sent, c.adapter.received
+        ));
+        for &(peer, last) in &net.members {
+            let mut ip = net.ip;
+            ip[3] = last;
+            let name = c
+                .friends
+                .iter()
+                .find(|f| f.profile.user_id == peer)
+                .map_or("—", |f| &f.profile.login);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(name);
+                let ip = std::net::Ipv4Addr::from(ip).to_string();
+                if ui.link(&ip).clicked() {
+                    ui.ctx().copy_text(ip)
+                }
+                if c.adapter.active(peer) && c.node.is_connected(peer) {
+                    ui.label("Связь подтверждена");
+                } else {
+                    ui.weak("Нет подтверждения");
+                    if net.ip[3] == 1
+                        && c.node.is_connected(peer)
+                        && ui.button("Повторить приглашение").clicked()
+                    {
+                        send(Invite(peer))
+                    }
+                }
+                if net.ip[3] == 1 && ui.button("Отозвать").clicked() {
+                    send(Remove(peer))
+                }
+            });
+        }
+        if net.ip[3] == 1 && net.members.len() < 32 {
+            for f in &c.friends {
+                let peer = f.profile.user_id;
+                if c.node.is_connected(peer)
+                    && !net.members.iter().any(|m| m.0 == peer)
+                    && ui
+                        .button(format!("Пригласить • {}", f.profile.login))
+                        .clicked()
+                {
+                    send(Invite(peer))
+                }
+            }
+        }
+    } else if let Some((peer, net)) = &c.adapter.invitation {
+        ui.label(format!(
+            "{} приглашает в «{}»",
+            c.host.login_of(*peer),
+            net.name
+        ));
+        if installed && ui.button("Принять и включить").clicked() {
+            send(Accept)
+        }
+        if ui.button("Отказаться").clicked() {
+            send(Decline)
+        }
+    } else if installed {
+        ui.add(
+            egui::TextEdit::singleline(&mut c.adapter.name)
+                .char_limit(40)
+                .hint_text("Название сети"),
+        );
+        if !c.adapter.name.trim().is_empty() && ui.button("Создать и включить").clicked()
+        {
+            send(Create)
+        }
+    }
+    ui.label(&c.adapter.status);
 }

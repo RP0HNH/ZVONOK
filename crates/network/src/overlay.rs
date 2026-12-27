@@ -110,10 +110,19 @@ impl MediaBridge {
         }
     }
 
-    pub(crate) fn start(self: &Arc<Self>) {
+    pub(crate) fn send_motion(&self, packet: Vec<u8>) {
+        let _ = self.connection.send_datagram(Bytes::from(packet));
+    }
+    pub(crate) fn start(self: &Arc<Self>, node: std::sync::Weak<Node>, peer: UserId) {
         let bridge = self.clone();
         tokio::spawn(async move {
             while let Ok(packet) = bridge.connection.read_datagram().await {
+                if packet.len() == 32 && packet.starts_with(b"ZMV1") {
+                    if let Some(node) = node.upgrade() {
+                        node.motion_datagram(peer, &bridge, &packet);
+                    }
+                    continue;
+                }
                 let Some((&lane, payload)) = packet.split_first() else {
                     continue;
                 };
@@ -213,7 +222,34 @@ pub fn internet_builder() -> iroh::endpoint::Builder {
     builder
 }
 
+// Invitations may refer only to a built-in public relay, never an arbitrary URL.
+fn public_relays() -> [iroh::RelayUrl; 4] {
+    use iroh::defaults::prod::*;
+    [
+        default_eu_relay().url,
+        default_na_east_relay().url,
+        default_na_west_relay().url,
+        default_ap_relay().url,
+    ]
+}
+
 impl Node {
+    pub fn invitation(&self) -> String {
+        let mut link = crate::vlan::invitation(&self.identity.public_key().to_bytes());
+        if let Some(index) = self.home_tag() {
+            link.push_str(&format!("?r={index}"));
+        }
+        link
+    }
+
+    pub fn home_tag(&self) -> Option<u8> {
+        let addr = self.overlay_address()?;
+        public_relays()
+            .iter()
+            .position(|url| addr.relay_urls().any(|r| r == url))
+            .map(|i| i as u8)
+    }
+
     pub fn overlay_address(&self) -> Option<EndpointAddr> {
         self.overlay.lock().as_ref().map(Endpoint::addr)
     }
@@ -232,6 +268,13 @@ impl Node {
                 .iter()
                 .any(|r| r.is_connected())
         })
+    }
+
+    pub async fn recheck_network(&self) {
+        let endpoint = self.overlay.lock().clone();
+        if let Some(ep) = endpoint {
+            ep.network_change().await;
+        }
     }
 
     pub fn overlay_enabled(&self) -> bool {
@@ -299,14 +342,18 @@ impl Node {
                 };
                 tokio::spawn(async move {
                     let result = tokio::time::timeout(Duration::from_secs(20), async {
-                        let connection = incoming.await?;
-                        node.overlay_channel(connection, false).await
+                        let connection = incoming.await.context("Установка QUIC")?;
+                        node.overlay_channel(connection, false)
+                            .await
+                            .context("Подтверждение профиля")
                     })
                     .await;
                     drop(permit);
                     match result {
                         Ok(Ok(channel)) => node.serve_channel(channel, None).await,
-                        Ok(Err(e)) => tracing::warn!(error=%e,"Входящее соединение прервано"),
+                        Ok(Err(e)) => {
+                            tracing::warn!(error=%format!("{e:#}"),"Входящее соединение прервано")
+                        }
                         Err(_) => {
                             tracing::warn!("Истекло время подтверждения входящего соединения")
                         }
@@ -318,8 +365,19 @@ impl Node {
     }
 
     pub async fn connect_overlay(self: &Arc<Self>, public_key: [u8; 32]) -> Result<UserId> {
-        let id = EndpointId::from_bytes(&public_key)?;
-        self.connect_overlay_addr(EndpointAddr::new(id)).await
+        self.connect_with_hint(public_key, None).await
+    }
+
+    pub(crate) async fn connect_with_hint(
+        self: &Arc<Self>,
+        public_key: [u8; 32],
+        relay: Option<u8>,
+    ) -> Result<UserId> {
+        let mut addr = EndpointAddr::new(EndpointId::from_bytes(&public_key)?);
+        if let Some(url) = relay.and_then(|r| public_relays().get(r as usize).cloned()) {
+            addr = addr.with_relay_url(url);
+        }
+        self.connect_overlay_addr(addr).await
     }
 
     pub async fn connect_overlay_addr(self: &Arc<Self>, address: EndpointAddr) -> Result<UserId> {
@@ -341,7 +399,9 @@ impl Node {
         if connected() {
             return Ok(remote);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.online()).await;
+        if address.relay_urls().next().is_none() && address.ip_addrs().next().is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+        }
         let ep = &endpoint;
         let dial = |addr: EndpointAddr, seconds| async move {
             tokio::time::timeout(Duration::from_secs(seconds), async {
@@ -364,12 +424,20 @@ impl Node {
                 // If publication of the peer address is delayed, peers on the
                 // same home relay can connect using just the verified key.
                 // Keep discovery enabled for friends using a different relay.
-                let mut retry = address;
-                if retry.relay_urls().next().is_none() {
+                // A stored relay can go stale after a move. Retry with discovery
+                // and our local relay, without pinning the failed address.
+                let mut retry = EndpointAddr::new(address.id);
+                {
                     for relay in endpoint.home_relay_status().get() {
                         if relay.is_connected() {
                             retry = retry.with_relay_url(relay.url().clone());
                         }
+                    }
+                }
+                // Only try the stock pool when our own transport uses public relays.
+                if self.home_tag().is_some() {
+                    for relay in public_relays() {
+                        retry = retry.with_relay_url(relay);
                     }
                 }
                 match dial(retry, 18).await {
@@ -377,6 +445,16 @@ impl Node {
                     Err(_) if connected() => return Ok(remote),
                     Err(e) => {
                         tracing::warn!(error=%format!("{e:#}"),"Не удалось подключиться по коду");
+                        if first.to_string().contains("личности")
+                            || e.to_string().contains("личности")
+                        {
+                            anyhow::bail!(
+                                "Не удалось подтвердить профиль. Сверьте версии и приглашение."
+                            );
+                        }
+                        if format!("{e:#}").contains("No addressing information") {
+                            anyhow::bail!("Служба поиска не вернула маршрут. Попросите новое приглашение после подключения друга к ретранслятору.");
+                        }
                         if !self.relay_connected() {
                             anyhow::bail!("Нет связи с ретранслятором. Проверьте интернет и доступ ZVONOK к HTTPS в настройках сети.");
                         }
@@ -478,6 +556,7 @@ mod tests {
                     id: b.self_id,
                     key: parse_contact_code(&code),
                     lan: None,
+                    relay: None,
                 })
                 .await;
             if result.is_ok() {

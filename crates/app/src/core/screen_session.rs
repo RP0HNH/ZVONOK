@@ -32,6 +32,7 @@ pub struct ScreenView {
 }
 
 pub struct IncomingScreen {
+    pub hevc: bool,
     pub session_id: String,
     pub from: ProfileInfo,
     pub width: u32,
@@ -41,6 +42,8 @@ pub struct IncomingScreen {
 }
 
 pub struct PendingScreen {
+    pub video: Video,
+    pub hevc: bool,
     pub mode: Option<DesktopMode>,
     pub started: std::time::Instant,
     pub session_id: String,
@@ -49,10 +52,48 @@ pub struct PendingScreen {
     pub fps: u32,
 }
 
-pub const SCREEN_MAX_W: u32 = 1920;
-pub const SCREEN_MAX_H: u32 = 1080;
-pub const SCREEN_FPS: u32 = 30;
-pub const SCREEN_BITRATE: u32 = 8_000_000;
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Video {
+    pub monitor: String,
+    pub preset: usize,
+    pub height: u32,
+    pub fps: u32,
+    pub mbps: u32,
+    pub adaptive: bool,
+    pub hevc: bool,
+}
+impl Default for Video {
+    fn default() -> Self {
+        Self {
+            monitor: String::new(),
+            preset: 0,
+            height: 1080,
+            fps: 60,
+            mbps: 8,
+            adaptive: true,
+            hevc: true,
+        }
+    }
+}
+impl Video {
+    pub fn limits(&self) -> (u32, u32, u32, u32) {
+        let (height, fps, mbps) = match self.preset {
+            1 => (720, 30, 2),
+            2 => (1080, 60, 8),
+            3 => (1080, 120, 20),
+            4 => (1440, 60, 24),
+            5 => (2160, 60, 48),
+            6 => (
+                self.height.clamp(360, 2160),
+                self.fps.clamp(15, 120),
+                self.mbps.clamp(1, 80),
+            ),
+            _ => (1080, 60, 10),
+        };
+        (height * 16 / 9, height, fps, mbps * 1_000_000)
+    }
+}
 
 fn overlay(node: &Node, peer: UserId) -> Option<Arc<MediaBridge>> {
     node.peers.lock().get(&peer).and_then(|p| p.media.clone())
@@ -64,10 +105,9 @@ fn detach(node: &Node, peer: UserId) {
     }
 }
 
-pub fn capped_dims(w: u32, h: u32) -> (u32, u32) {
-    let scale = (SCREEN_MAX_W as f64 / w as f64)
-        .min(SCREEN_MAX_H as f64 / h as f64)
-        .min(1.0);
+fn capped_dims(w: u32, h: u32, video: &Video) -> (u32, u32) {
+    let (mw, mh, _, _) = video.limits();
+    let scale = (mw as f64 / w as f64).min(mh as f64 / h as f64).min(1.0);
     (
         ((w as f64 * scale) as u32 & !1).max(2),
         ((h as f64 * scale) as u32 & !1).max(2),
@@ -124,7 +164,10 @@ async fn start_offer(
     peers: Vec<UserId>,
     grant: Option<(String, DesktopMode)>,
 ) {
-    let cap = match ::screen::capture::Capture::primary() {
+    let video = c.lock().settings.video.clone();
+    let hevc = video.hevc && peers.len() == 1;
+    let (_, _, fps, _) = video.limits();
+    let cap = match ::screen::capture::Capture::open(&video.monitor) {
         Ok(cap) => cap,
         Err(e) => {
             let mut core = c.lock();
@@ -135,7 +178,8 @@ async fn start_offer(
             return;
         }
     };
-    let (width, height) = capped_dims(cap.width as u32, cap.height as u32);
+    let (width, height) = capped_dims(cap.width as u32, cap.height as u32, &video);
+    drop(cap);
     let key = crypto::VoiceCipher::random_key();
     let session_id = grant
         .as_ref()
@@ -164,12 +208,14 @@ async fn start_offer(
         }
         core.desktop.standalone = grant.is_some();
         core.pending_screen = Some(PendingScreen {
+            video,
+            hevc,
             mode: grant.map(|g| g.1),
             started: std::time::Instant::now(),
             session_id: session_id.clone(),
             peers: peers.clone(),
             key,
-            fps: SCREEN_FPS,
+            fps,
         });
     }
     let node = c.lock().node.clone();
@@ -178,11 +224,12 @@ async fn start_offer(
         let c = c.clone();
         let session_id = session_id.clone();
         let req = Request::ScreenOffer {
+            hevc,
             session_id: session_id.clone(),
             udp_port: 0,
             width,
             height,
-            fps: SCREEN_FPS,
+            fps,
             key_b64: B64.encode(key),
         };
         tokio::spawn(async move {
@@ -210,6 +257,7 @@ async fn start_offer(
 
 pub fn offer_received(c: &mut Core, peer: UserId, req: Request) -> Result<(), common::Error> {
     let Request::ScreenOffer {
+        hevc,
         session_id,
         width,
         height,
@@ -223,7 +271,12 @@ pub fn offer_received(c: &mut Core, peer: UserId, req: Request) -> Result<(), co
     let Some(key) = decode_key(&key_b64) else {
         return Err(common::Error::Invalid("ключ демонстрации".into()));
     };
-    if uuid::Uuid::parse_str(&session_id).is_err() || width == 0 || height == 0 {
+    if uuid::Uuid::parse_str(&session_id).is_err()
+        || !(2..=3840).contains(&width)
+        || !(2..=2160).contains(&height)
+        || width % 2 + height % 2 != 0
+        || !(1..=120).contains(&fps)
+    {
         return Err(common::Error::Invalid("параметры демонстрации".into()));
     }
     let requested = c.desktop.outgoing.as_ref().is_some_and(|p| {
@@ -239,6 +292,7 @@ pub fn offer_received(c: &mut Core, peer: UserId, req: Request) -> Result<(), co
         .map(|f| f.profile.login.clone())
         .unwrap_or_else(|| format!("Узел {}", peer.short()));
     c.incoming_screen = Some(IncomingScreen {
+        hevc: hevc && c.settings.video.hevc,
         session_id,
         from: ProfileInfo {
             user_id: peer,
@@ -272,11 +326,11 @@ pub async fn accept(c: &Arc<Mutex<Core>>) {
         core.incoming_screen.take()
     };
     let Some(inc) = inc else { return };
-    let Some(route) = c.lock().node.route(inc.from.user_id) else {
+    let Some(_) = c.lock().node.route(inc.from.user_id) else {
         return;
     };
-    let addr = route.addr;
-    let handle = match ::screen::viewer::start(0, inc.key, inc.width, inc.height, addr) {
+
+    let handle = match ::screen::viewer::start_codec(0, inc.key, inc.width, inc.height, inc.hevc) {
         Ok(h) => h,
         Err(e) => {
             c.lock()
@@ -284,6 +338,7 @@ pub async fn accept(c: &Arc<Mutex<Core>>) {
             return;
         }
     };
+    let hevc = handle.hevc;
     let udp_port = handle.udp_port;
     {
         let mut core = c.lock();
@@ -311,7 +366,9 @@ pub async fn accept(c: &Arc<Mutex<Core>>) {
         .request(
             inc.from.user_id,
             Request::ScreenAnswer {
+                sound: true,
                 session_id: inc.session_id,
+                hevc,
                 accept: true,
                 udp_port,
             },
@@ -334,7 +391,9 @@ pub async fn decline(c: &Arc<Mutex<Core>>) {
         .request(
             inc.from.user_id,
             Request::ScreenAnswer {
+                sound: true,
                 session_id: inc.session_id,
+                hevc: false,
                 accept: false,
                 udp_port: 0,
             },
@@ -343,8 +402,16 @@ pub async fn decline(c: &Arc<Mutex<Core>>) {
         .await;
 }
 
-pub fn answer_received(c: &mut Core, peer: UserId, session_id: &str, accept: bool, udp_port: u16) {
-    let (key, fps, mode, sid, expired) = {
+pub fn answer_received(
+    c: &mut Core,
+    peer: UserId,
+    session_id: &str,
+    accept: bool,
+    udp_port: u16,
+    hevc: bool,
+    sound: bool,
+) {
+    let (key, fps, mode, sid, expired, video, hevc) = {
         let Some(p) = c
             .pending_screen
             .as_mut()
@@ -359,6 +426,8 @@ pub fn answer_received(c: &mut Core, peer: UserId, session_id: &str, accept: boo
             p.mode,
             p.session_id.clone(),
             p.started.elapsed().as_secs() >= 45,
+            p.video.clone(),
+            hevc && p.hevc,
         )
     };
     let last = c
@@ -390,15 +459,27 @@ pub fn answer_received(c: &mut Core, peer: UserId, session_id: &str, accept: boo
         return;
     };
     if c.screen_host.is_none() {
-        match ::screen::host::start(::screen::host::HostConfig {
-            dest,
-            key,
-            fps,
-            bitrate: if relayed { 2_500_000 } else { SCREEN_BITRATE },
-            max_width: SCREEN_MAX_W,
-            max_height: SCREEN_MAX_H,
-        }) {
+        let (max_width, max_height, _, rate) = video.limits();
+        match ::screen::host::start_on(
+            ::screen::host::HostConfig {
+                dest,
+                key,
+                fps,
+                bitrate: if relayed && video.preset == 0 {
+                    3_000_000
+                } else {
+                    rate
+                },
+                max_width,
+                max_height,
+            },
+            video.monitor,
+            hevc,
+        ) {
             Ok(handle) => {
+                if sound {
+                    handle.allow_sound(dest);
+                }
                 if let Some(bridge) = bridge {
                     let _ = bridge.media_addr(MediaLane::Screen, handle.udp_port);
                 }
@@ -422,7 +503,13 @@ pub fn answer_received(c: &mut Core, peer: UserId, session_id: &str, accept: boo
         }
     } else if let Some(h) = c.screen_host.as_mut().filter(|h| h.session_id == sid) {
         // Ещё один зритель группы: тот же поток, управление остаётся у первого.
-        h.handle.add_dest(dest);
+        if let Err(e) = h.handle.add_dest(dest) {
+            c.toast(e.to_string(), ToastKind::Error);
+            return;
+        }
+        if sound {
+            h.handle.allow_sound(dest);
+        }
         h.viewers.push(ViewerLink { peer, dest });
         if let Some(bridge) = bridge {
             let _ = bridge.media_addr(MediaLane::Screen, h.handle.udp_port);
@@ -571,11 +658,18 @@ pub fn grant_control(c: &mut Core, peer: UserId, allow: bool) {
     c.desktop.prompt = None;
     let session_id = h.session_id.clone();
     let node = c.node.clone();
+    if let Some(p) = node.route(peer) {
+        p.clear_motion();
+    }
     if allow {
         if h.mode == DesktopMode::View {
             h.mode = DesktopMode::Full;
         }
         let prev = h.controller.replace(peer);
+        if prev.is_some_and(|old| old != peer) {
+            h.handle.set_control(false);
+            h.clipboard = Default::default();
+        }
         h.handle.set_control(true);
         if c.ctrl_esc.is_none() {
             c.ctrl_esc = Some(hotkey::spawn(c.cmd_tx.clone()));
@@ -589,6 +683,7 @@ pub fn grant_control(c: &mut Core, peer: UserId, allow: bool) {
                     .request(
                         prev,
                         Request::ScreenControl {
+                            motion: true,
                             session_id: sid,
                             allow: false,
                             mouse_only: false,
@@ -603,6 +698,7 @@ pub fn grant_control(c: &mut Core, peer: UserId, allow: bool) {
                 .request(
                     peer,
                     Request::ScreenControl {
+                        motion: true,
                         session_id,
                         allow: true,
                         mouse_only,
@@ -624,6 +720,7 @@ pub fn grant_control(c: &mut Core, peer: UserId, allow: bool) {
                     .request(
                         prev,
                         Request::ScreenControl {
+                            motion: true,
                             session_id,
                             allow: false,
                             mouse_only: false,
@@ -821,10 +918,13 @@ pub fn keyframe_received(c: &Core, peer: UserId, session_id: &str) -> Result<(),
         .filter(|h| h.session_id == session_id && h.viewers.iter().any(|v| v.peer == peer))
         .ok_or(common::Error::Forbidden)?;
     h.handle.request_keyframe();
+    if c.settings.video.adaptive {
+        h.handle.adapt(true);
+    }
     Ok(())
 }
 
-pub fn periodic(c: &mut Core) {
+pub fn feedback(c: &Core) {
     if let Some(v) = &c.screen_view {
         if v.handle.take_keyframe_request() {
             let peer = v.peer;
@@ -840,6 +940,20 @@ pub fn periodic(c: &mut Core) {
                     .await;
             });
         }
+    }
+}
+pub fn periodic(c: &mut Core) {
+    if let Some(h) = c.screen_host.as_ref().filter(|_| c.settings.video.adaptive) {
+        let congested = h.viewers.iter().any(|v| {
+            c.node.route(v.peer).is_some_and(|p| {
+                let h = p.health();
+                h.consecutive > 0
+                    || h.jitter > 35.
+                    || h.rtt.is_some_and(|r| r >= 150.)
+                    || p.backlog() > 8
+            })
+        });
+        h.handle.adapt(congested);
     }
     let host_err = c
         .screen_host

@@ -12,7 +12,7 @@ fn permissions(mode: DesktopMode) -> &'static str {
     match mode {
         View => "Виден экран. Ввод отключён.",
         Mouse => "Просмотр и мышь без клавиатуры.",
-        Full => "Экран, мышь, клавиатура и буфер обмена (текст и файлы).",
+        Full => "Экран, мышь, клавиатура и буфер обмена (текст, изображения и файлы).",
     }
 }
 fn choices(ui: &mut Ui, mode: &mut DesktopMode) {
@@ -30,6 +30,7 @@ pub(super) struct Remote {
     settings_mode: DesktopMode,
     new_pass: String,
     confirm: String,
+    displays: Vec<String>,
 }
 impl Default for Remote {
     fn default() -> Self {
@@ -40,6 +41,7 @@ impl Default for Remote {
             settings_mode: View,
             new_pass: String::new(),
             confirm: String::new(),
+            displays: Vec::new(),
         }
     }
 }
@@ -54,7 +56,88 @@ fn password(ui: &mut Ui, text: &mut String, hint: &str) {
 }
 impl ZvonokApp {
     pub(super) fn remote_settings(&mut self, ui: &mut Ui) {
-        ui.strong("Неконтролируемый доступ");
+        ui.collapsing("Общий буфер обмена", |ui| {
+            let mut c = self.core.lock();
+            let p = &mut c.settings.clip_policy;
+            let previous = *p;
+            ui.checkbox(&mut p.enabled, "Разрешить при полном управлении");
+            ui.add_enabled_ui(p.enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut p.text, "Текст");
+                    ui.checkbox(&mut p.images, "Изображения");
+                    ui.checkbox(&mut p.files, "Файлы");
+                });
+                ui.checkbox(&mut p.send, "Отправлять с этого ПК");
+                ui.checkbox(&mut p.receive, "Принимать на этот ПК");
+            });
+            if *p != previous {
+                c.clipboard.cancelled = true;
+                if let Some(h) = c.screen_host.as_mut() {
+                    h.clipboard = Default::default();
+                }
+            }
+        });
+        ui.collapsing("Видео • источник и качество", |ui| {
+            if ui.button("Найти мониторы").clicked() {
+                match ::screen::capture::Capture::monitors() {
+                    Ok(names) => self.remote.displays = names,
+                    Err(e) => self.core.lock().toast(e.to_string(), ToastKind::Error),
+                }
+            }
+            let mut c = self.core.lock();
+            let video = &mut c.settings.video;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut video.monitor, String::new(), "Основной");
+                for name in &self.remote.displays {
+                    ui.selectable_value(&mut video.monitor, name.clone(), name);
+                }
+            });
+            if !video.monitor.is_empty() {
+                ui.label(&video.monitor);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in [
+                    "Авто",
+                    "Экономичный",
+                    "Сбалансированный",
+                    "Игровой",
+                    "Высокое качество",
+                    "Максимальный",
+                    "Вручную",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.selectable_value(&mut video.preset, i, *label);
+                }
+            });
+            if video.preset == 6 {
+                ui.add(egui::Slider::new(&mut video.height, 360..=2160).text("Высота"));
+                ui.add(egui::Slider::new(&mut video.fps, 15..=120).text("Кадров/с"));
+                ui.add(egui::Slider::new(&mut video.mbps, 1..=80).text("Мбит/с"));
+            }
+            let (w, h, f, b) = video.limits();
+            ui.weak(format!(
+                "Пределы следующего показа • {w}×{h} • {f} к/с • {} Мбит/с",
+                b / 1_000_000
+            ));
+            ui.checkbox(&mut video.hevc, "Разрешить HEVC для одного зрителя");
+            ui.checkbox(&mut video.adaptive, "Адаптировать битрейт");
+            if let Some(host) = &c.screen_host {
+                let s = host.handle.stats.lock().unwrap();
+                ui.label(format!(
+                    "{} • {}×{} • {:.1} к/с • {:.0} кбит/с • NV12 на {}",
+                    s.encoder,
+                    s.width,
+                    s.height,
+                    s.fps,
+                    s.kbps,
+                    if s.gpu_conversion { "GPU" } else { "CPU" }
+                ));
+            }
+        });
+        ui.separator();
+        ui.strong("Доступ по паролю");
         ui.label("Только для друзей. После проверки пароля сеанс начнётся через 10 секунд, если вы его не отмените.");
         ui.add_space(8.);
         let remote = &mut self.remote;

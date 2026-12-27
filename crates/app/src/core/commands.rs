@@ -43,6 +43,27 @@ fn manage_chat(core: &Arc<Mutex<Core>>, cid: ChatId, req: Request) {
 
 pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
     match cmd {
+        Cmd::Adapter(action) => virtual_net::command(core, action),
+        Cmd::Diagnose => {
+            let mut c = core.lock();
+            c.last_attempt.clear();
+            c.next_profile = std::time::Instant::now();
+            let check = c.node.clone();
+            tokio::spawn(async move {
+                check.recheck_network().await;
+            });
+            let node = c.node.clone();
+            for id in node.connected() {
+                let n = node.clone();
+                tokio::spawn(async move {
+                    n.probe(id).await;
+                });
+            }
+            c.toast(
+                "Проверяем ответы друзей и доступные маршруты",
+                ToastKind::Info,
+            );
+        }
         Cmd::EnableInternet => {
             enable_internet(core).await;
         }
@@ -210,6 +231,7 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
         }
         Cmd::FriendRemove(user) => {
             let mut c = core.lock();
+            virtual_net::forget(&mut c, user);
             let _ = c.host.friend_remove(user);
             c.friends.retain(|f| f.profile.user_id != user);
             screen_session::disconnect(&mut c, user);
@@ -229,6 +251,7 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
             let mut c = core.lock();
             let _ = c.host.block(user, blocked);
             if blocked {
+                virtual_net::forget(&mut c, user);
                 c.friends.retain(|f| f.profile.user_id != user);
                 screen_session::disconnect(&mut c, user);
             }
@@ -619,6 +642,11 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
         let dest = known.map(|id| {
             let mut dest = c.destination(id);
             dest.key = code.or(dest.key);
+            if addr.starts_with("zv://") {
+                if let Ok((_, Some(tag))) = network::vlan::split_invitation(addr) {
+                    dest.relay = Some(tag);
+                }
+            }
             if c.settings.relay_only && dest.key.is_some() && c.settings.internet {
                 dest.lan = None;
             }
@@ -694,12 +722,14 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
             };
             let result = async {
                 let hello = request(Request::Hello {
+                    relay: node.home_tag(),
                     protocol_version: common::PROTOCOL_VERSION,
                     app_version: common::APP_VERSION.into(),
                     profile,
                 })
                 .await;
                 let ResponseBody::Hello {
+                    relay,
                     profile,
                     protocol_version,
                 } = hello?
@@ -716,6 +746,7 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                     if let Some(sock) = sock {
                         c.addr_book.insert(peer, sock);
                     }
+                    c.remember_relay(peer, relay.or_else(|| dest.and_then(|d| d.relay)));
                     c.remember_contact_key(peer);
                     if add {
                         c.host.outgoing_request(peer)?;
@@ -723,7 +754,9 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                     c.self_profile()
                 };
                 if add {
-                    let ack = request(Request::FriendRequest { profile: me }).await?;
+                    let ack = request(Request::FriendRequest { profile: me })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Нет подтверждения доставки заявки. {e}"))?;
                     anyhow::ensure!(
                         matches!(ack, ResponseBody::Accepted),
                         "Друг не подтвердил получение запроса"

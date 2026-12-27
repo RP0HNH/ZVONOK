@@ -217,14 +217,49 @@ impl Capture {
     }
 
     pub(crate) fn open_with_latency(device_id: Option<&str>, low_latency: bool) -> Result<Self> {
+        Self::open_capture(device_id, low_latency, false)
+    }
+    pub fn loopback() -> Result<Self> {
+        Self::open_capture(None, false, true)
+    }
+    fn open_capture(device_id: Option<&str>, low_latency: bool, loopback: bool) -> Result<Self> {
         let com = ComInit::new()?;
-        let dev = device_by_id(eCapture, device_id)?;
-        let (client, format, period_ms) = open_shared_client(&dev, low_latency)?;
+        let (client, format, period_ms) = if loopback {
+            unsafe extern "C" {
+                fn zv_loopback(client: *mut *mut std::ffi::c_void) -> windows::core::HRESULT;
+            }
+            // The helper returns one owned, initialized IAudioClient on success.
+            let mut raw = std::ptr::null_mut();
+            unsafe { zv_loopback(&mut raw) }
+                .ok()
+                .context("Windows не смогла исключить звук ZVONOK. Трансляция звука отключена.")?;
+            (
+                unsafe { IAudioClient::from_raw(raw) },
+                MixFormat {
+                    channels: 2,
+                    rate: 48000,
+                    float: false,
+                    bits: 16,
+                },
+                10.,
+            )
+        } else {
+            let dev = device_by_id(eCapture, device_id)?;
+            open_shared_client(&dev, low_latency)?
+        };
         unsafe {
             let event = CreateEventW(None, false, false, None)?;
-            client.SetEventHandle(event)?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
+            let capture: IAudioCaptureClient = match client
+                .SetEventHandle(event)
+                .and_then(|_| client.GetService())
+                .and_then(|service| client.Start().map(|_| service))
+            {
+                Ok(capture) => capture,
+                Err(err) => {
+                    let _ = CloseHandle(event);
+                    return Err(err.into());
+                }
+            };
             Ok(Capture {
                 _com: com,
                 client,

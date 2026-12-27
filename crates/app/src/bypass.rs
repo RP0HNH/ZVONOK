@@ -1,0 +1,156 @@
+//! Обход ограничений (РФ) «из коробки»: портативный Tor загружается с GitHub
+//! (Chara-Freedom/Tor-Portable) при включении обхода, обновляется повторной
+//! загрузкой и поднимает HTTP‑туннель (HTTPTunnelPort 9080). Relay‑трафик ZVONOK
+//! идёт через него поверх TLS, обходя поведенческую заморозку ТСПУ.
+//!
+//! Для «белых списков» (IP/AS‑фильтрация) additionally нужен транзит через
+//! разрешённый CDN — см. docs; Tor с мостами meek/obfs4 закрывает DPI.
+
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const TOR_HTTP_PROXY: &str = "http://127.0.0.1:9080";
+const TOR_REPO_ZIP: &str =
+    "https://codeload.github.com/Chara-Freedom/Tor-Portable/zip/refs/heads/main";
+
+fn base_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+fn tor_dir() -> Option<PathBuf> {
+    let dir = base_dir()?.join("tor");
+    find_tor_exe(&dir).map(|exe| exe.parent().unwrap().to_path_buf())
+}
+
+fn find_tor_exe(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut depth = 0;
+    while let Some(dir) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("tor.exe")) {
+                return Some(p);
+            }
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+        depth += 1;
+    }
+    None
+}
+
+fn run(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Загружает и распаковывает Tor‑Portable, если его ещё нет. Возвращает каталог.
+pub fn ensure_tor() -> Option<PathBuf> {
+    if let Some(dir) = tor_dir() {
+        return Some(dir);
+    }
+    let base = base_dir()?;
+    let zip = base.join("tor-download.zip");
+    let tmp = base.join("tor-extract");
+    if !run("curl", &["-L", "--fail", "--silent", "--show-error", "-o", zip.to_str()?, TOR_REPO_ZIP]) {
+        tracing::warn!("не удалось скачать Tor-Portable");
+        return None;
+    }
+    let _ = std::fs::create_dir_all(&tmp);
+    if !run("tar", &["-xf", zip.to_str()?, "-C", tmp.to_str()?]) {
+        tracing::warn!("не удалось распаковать Tor-Portable");
+        return None;
+    }
+    let exe = find_tor_exe(&tmp)?;
+    let src = exe.parent()?.to_path_buf();
+    let dst = base.join("tor");
+    let _ = std::fs::remove_dir_all(&dst);
+    std::fs::rename(&src, &dst).ok()?;
+    let _ = std::fs::remove_file(&zip);
+    let _ = std::fs::remove_dir_all(&tmp);
+    tor_dir()
+}
+
+/// Запускает Tor (если ещё не запущен) и ждёт HTTP‑туннель. Возвращает URL прокси.
+pub fn start_tor() -> Option<String> {
+    let dir = ensure_tor()?;
+    let tor_exe = find_tor_exe(&dir)?;
+    let torrc = find_torrc(&dir).unwrap_or_else(|| {
+        let p = dir.join("torrc");
+        write_default_torrc(&p);
+        p
+    });
+    if port_open(9080) {
+        return Some(TOR_HTTP_PROXY.to_owned());
+    }
+    let mut cmd = std::process::Command::new(&tor_exe);
+    cmd.arg("-f").arg(&torrc).current_dir(&dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if cmd.spawn().is_err() {
+        tracing::warn!("не удалось запустить Tor");
+        return None;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(25) {
+        if port_open(9080) {
+            return Some(TOR_HTTP_PROXY.to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    tracing::warn!("Tor не поднял HTTP-туннель за 25 с");
+    None
+}
+
+/// Ищем родной torrc Tor‑Portable (в нём рабочие мосты для РФ).
+fn find_torrc(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("torrc"))
+            {
+                return Some(p);
+            }
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    None
+}
+
+/// Минимальный torrc с HTTP‑туннелем. Мосты добавляются родным torrc
+/// Tor‑Portable; без них Tor работает там, где не заблокирован.
+fn write_default_torrc(path: &Path) {
+    let _ = std::fs::write(
+        path,
+        "SocksPort 127.0.0.1:9050\nHTTPTunnelPort 127.0.0.1:9080\n",
+    );
+}
+
+fn port_open(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port))
+        .map(|_| true)
+        .unwrap_or(false)
+}
+
+/// Не блокирует runtime: загрузка/запуск Tor в blocking‑пуле.
+pub async fn tor_proxy() -> Option<String> {
+    tokio::task::spawn_blocking(start_tor).await.ok().flatten()
+}

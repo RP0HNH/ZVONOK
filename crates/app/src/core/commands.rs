@@ -575,16 +575,28 @@ pub(super) async fn handle_cmd(core: &Arc<Mutex<Core>>, cmd: Cmd) {
 }
 
 async fn enable_internet(core: &Arc<Mutex<Core>>) -> bool {
-    let (node, relay, relay_only) = {
+    let (node, relay, mut relay_only, mut proxy, bypass_tor) = {
         let c = core.lock();
         (
             c.node.clone(),
             c.settings.relay_url.trim().to_owned(),
             c.settings.relay_only,
+            c.settings.proxy_url.trim().to_owned(),
+            c.settings.bypass_tor,
         )
     };
+    if bypass_tor {
+        if let Some(p) = crate::bypass::tor_proxy().await {
+            proxy = p;
+            relay_only = true;
+        }
+    }
     let result = node
-        .start_overlay((!relay.is_empty()).then_some(relay.as_str()), relay_only)
+        .start_overlay(
+            (!relay.is_empty()).then_some(relay.as_str()),
+            relay_only,
+            (!proxy.is_empty()).then_some(proxy.as_str()),
+        )
         .await;
     let mut c = core.lock();
     if let Err(e) = result {
@@ -650,6 +662,12 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
             if c.settings.relay_only && dest.key.is_some() && c.settings.internet {
                 dest.lan = None;
             }
+            // Свой ретранслятор из приглашения либо из настроек — чтобы первый
+            // набор шёл через достижимый узел, а не через публичный DNS/relay.
+            dest.relay_url = network::vlan::relay_override(addr).or_else(|| {
+                let relay = c.settings.relay_url.trim();
+                (c.settings.internet && !relay.is_empty()).then(|| relay.to_owned())
+            });
             dest
         });
         let sock = addr
@@ -659,8 +677,8 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
             .filter(|a| a.port() != 0);
         (c.node.clone(), c.self_profile(), dest, sock)
     };
-    let known = dest.map(|d| d.id);
-    let result = if let Some(mut target) = dest {
+    let known = dest.as_ref().map(|d| d.id);
+    let result = if let Some(mut target) = dest.clone() {
         if !node.is_connected(target.id) {
             core.lock()
                 .toast("Подключаемся к виртуальной сети…", ToastKind::Info);
@@ -670,7 +688,7 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
         let first = if needs_internet && target.lan.is_none() {
             None
         } else {
-            Some(node.connect_virtual(target).await)
+            Some(node.connect_virtual(target.clone()).await)
         };
         match first {
             Some(Ok(id)) => Ok(id),
@@ -679,6 +697,13 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
                 if !enable_internet(core).await {
                     return;
                 }
+                // Даём узлу выйти в сеть до набора, иначе dial уйдёт раньше
+                // публикации адреса и упрётся в таймаут.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    node.overlay_online(),
+                )
+                .await;
                 target.lan = None;
                 node.connect_virtual(target).await
             }
@@ -705,15 +730,23 @@ async fn connect(core: &Arc<Mutex<Core>>, addr: &str, add: bool) {
             core.lock().toast("ID узла не совпадает", ToastKind::Error)
         }
         Ok(peer) => {
+            let retry_dest = dest.clone();
             let request = |message: Request| {
                 let node = node.clone();
+                let dest2 = retry_dest.clone();
                 async move {
-                    let timeout = std::time::Duration::from_secs(8);
+                    // Межконтинентальный relay медленнее LAN — больший бюджет.
+                    let timeout = std::time::Duration::from_secs(
+                        if node.route(peer).is_some_and(|p| p.media.is_some()) { 20 } else { 8 },
+                    );
                     let result = node.request(peer, message.clone(), timeout).await;
-                    if result.is_err() && !node.is_connected(peer) {
-                        // Only retry idempotent Hello and invitation after a dropped channel.
-                        if let Some(target) = dest {
-                            node.connect_virtual(target).await?;
+                    if result.is_err() {
+                        // Повторяем идемпотентные Hello/заявку при любом таймауте,
+                        // переподключаясь, если канал выпал.
+                        if let Some(target) = dest2 {
+                            if !node.is_connected(peer) {
+                                node.connect_virtual(target).await?;
+                            }
                             return node.request(peer, message, timeout).await;
                         }
                     }

@@ -157,6 +157,7 @@ fn virtual_stale_lan_falls_back_to_relay_then_upgrades_to_lan() {
     let port = b.lock().actual_tcp_port;
     let mut dest = network::vlan::Destination {
         relay: None,
+        relay_url: None,
         id: bid,
         key: Some(b.lock().identity.public_key().to_bytes()),
         lan: Some(([127, 0, 0, 1], other.lock().actual_tcp_port).into()),
@@ -165,7 +166,7 @@ fn virtual_stale_lan_falls_back_to_relay_then_upgrades_to_lan() {
     backend_b.run();
     backend_other.run();
     let _relay = test_transport(&rt, &[&a, &b], true);
-    assert_eq!(rt.block_on(node.connect_virtual(dest)).unwrap(), bid);
+    assert_eq!(rt.block_on(node.connect_virtual(dest.clone())).unwrap(), bid);
     assert!(!node.is_connected(other.lock().identity.user_id()));
     assert_eq!(node.route(bid).unwrap().route_name(), "Ретранслятор");
     dest.lan = Some(([127, 0, 0, 1], port).into());
@@ -1576,7 +1577,7 @@ fn public_relay_friend_request_without_ip_or_lookup() {
             (&first, iroh::defaults::prod::default_na_east_relay()),
             (&second, iroh::defaults::prod::default_eu_relay()),
         ] {
-            let builder = network::overlay::internet_builder()
+            let builder = network::overlay::internet_builder(None)
                 .clear_ip_transports()
                 .clear_address_lookup()
                 .relay_mode(RelayMode::Custom(relay.into()));
@@ -1725,6 +1726,7 @@ fn adapter_packet_over_relay_uses_authenticated_source_and_membership() {
                 id: second.self_id,
                 key: Some(key),
                 relay: None,
+                relay_url: None,
                 lan: None,
             })
             .await

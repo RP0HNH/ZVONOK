@@ -353,7 +353,7 @@ impl ZvonokApp {
             self.cmd(Cmd::EnableInternet);
             return;
         }
-        ui.ctx().copy_text(c.node.invitation());
+        ui.ctx().copy_text(c.invitation());
         c.toast(
             "Приглашение скопировано. Отправьте его другу.",
             ToastKind::Info,

@@ -213,8 +213,13 @@ mod dns {
     }
 }
 
-pub fn internet_builder() -> iroh::endpoint::Builder {
+pub fn internet_builder(proxy: Option<&str>) -> iroh::endpoint::Builder {
     let builder = Endpoint::builder(presets::N0).proxy_from_env();
+    // Явный прокси (обход ограничений): весь HTTPS/relay-трафик идёт через него.
+    let builder = match proxy.and_then(|p| p.parse().ok()) {
+        Some(url) => builder.proxy_url(url),
+        None => builder,
+    };
     #[cfg(windows)]
     let builder = builder.dns_resolver(iroh::dns::DnsResolver::custom(
         dns::SystemResolver::default(),
@@ -285,8 +290,9 @@ impl Node {
         self: &Arc<Self>,
         relay: Option<&str>,
         relay_only: bool,
+        proxy: Option<&str>,
     ) -> Result<()> {
-        let builder = internet_builder();
+        let builder = internet_builder(proxy);
         let builder = if let Some(value) = relay {
             builder.relay_mode(RelayMode::custom([value.parse()?]))
         } else {
@@ -319,16 +325,20 @@ impl Node {
             .await?;
         *self.overlay.lock() = Some(endpoint.clone());
         // Принимающая сторона должна сразу выйти в сеть (relay), иначе друг
-        // не найдёт её адрес и упрётся в таймаут маршрута.
+        // не найдёт её адрес и упрётся в таймаут маршрута. Повторяем, пока
+        // relay-сессия не установлена (сеть могла подняться не сразу).
         {
             let ep = endpoint.clone();
+            let node = self.clone();
             tokio::spawn(async move {
-                if tokio::time::timeout(Duration::from_secs(10), ep.online())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("межсетевой узел не вышел в сеть (relay) за 10 с");
+                for _ in 0..30 {
+                    let _ = tokio::time::timeout(Duration::from_secs(8), ep.online()).await;
+                    if node.relay_connected() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+                tracing::warn!("межсетевой узел не вышел в сеть (relay)");
             });
         }
         let weak = Arc::downgrade(self);
@@ -365,16 +375,20 @@ impl Node {
     }
 
     pub async fn connect_overlay(self: &Arc<Self>, public_key: [u8; 32]) -> Result<UserId> {
-        self.connect_with_hint(public_key, None).await
+        self.connect_with_hint(public_key, None, None).await
     }
 
     pub(crate) async fn connect_with_hint(
         self: &Arc<Self>,
         public_key: [u8; 32],
         relay: Option<u8>,
+        relay_url: Option<&str>,
     ) -> Result<UserId> {
         let mut addr = EndpointAddr::new(EndpointId::from_bytes(&public_key)?);
-        if let Some(url) = relay.and_then(|r| public_relays().get(r as usize).cloned()) {
+        // Свой ретранслятор из приглашения/настроек важнее публичного индекса.
+        if let Some(url) = relay_url.and_then(|u| u.parse().ok()) {
+            addr = addr.with_relay_url(url);
+        } else if let Some(url) = relay.and_then(|r| public_relays().get(r as usize).cloned()) {
             addr = addr.with_relay_url(url);
         }
         self.connect_overlay_addr(addr).await
@@ -399,9 +413,9 @@ impl Node {
         if connected() {
             return Ok(remote);
         }
-        if address.relay_urls().next().is_none() && address.ip_addrs().next().is_none() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
-        }
+        // Всегда ждём выхода локального узла в сеть перед набором: иначе первый
+        // dial уходит до публикации адреса/relay-сессии и упирается в таймаут.
+        let _ = tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await;
         let ep = &endpoint;
         let dial = |addr: EndpointAddr, seconds| async move {
             tokio::time::timeout(Duration::from_secs(seconds), async {
@@ -427,6 +441,10 @@ impl Node {
                 // A stored relay can go stale after a move. Retry with discovery
                 // and our local relay, without pinning the failed address.
                 let mut retry = EndpointAddr::new(address.id);
+                // Свой ретранслятор из приглашения сохраняем и в повторе.
+                for url in address.relay_urls() {
+                    retry = retry.with_relay_url(url.clone());
+                }
                 {
                     for relay in endpoint.home_relay_status().get() {
                         if relay.is_connected() {
@@ -524,7 +542,7 @@ mod tests {
                     }
                 }
             });
-            let builder = internet_builder();
+            let builder = internet_builder(None);
             let mode = std::env::var("ZVONOK_TEST_TRANSPORT").unwrap_or_default();
             let builder = if matches!(mode.as_str(), "single-relay" | "split-relay") {
                 let relay = if mode == "split-relay" && name == "recipient" {
@@ -557,6 +575,7 @@ mod tests {
                     key: parse_contact_code(&code),
                     lan: None,
                     relay: None,
+                    relay_url: None,
                 })
                 .await;
             if result.is_ok() {

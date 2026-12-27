@@ -437,9 +437,9 @@ pub mod node {
                 h.probing = true;
             }
             let start = std::time::Instant::now();
-            let reply = self
-                .request(id, Request::Ping, std::time::Duration::from_secs(2))
-                .await;
+            // Межконтинентальный relay даёт всплески RTT — 2 с ложно рвали канал.
+            let probe_timeout = std::time::Duration::from_secs(if route.media.is_some() { 5 } else { 2 });
+            let reply = self.request(id, Request::Ping, probe_timeout).await;
             if !self.route(id)?.tx.same_channel(&route.tx) {
                 return None;
             }
@@ -545,8 +545,9 @@ pub mod node {
                 // При одновременном соединении обе стороны выбирают один канал.
                 if let Some(existing) = peers.get(&peer) {
                     let prefer_existing = if existing.media.is_some() != ch.media.is_some() {
-                        // A verified TCP path on the LAN wins over an overlay path.
-                        existing.media.is_none()
+                        // A live TCP path on the LAN wins over an overlay path;
+                        // a retired/closed LAN handle must not block a fresh overlay.
+                        existing.media.is_none() && !existing.tx.is_closed()
                     } else {
                         (self.self_id < peer) != ready.is_some()
                     };

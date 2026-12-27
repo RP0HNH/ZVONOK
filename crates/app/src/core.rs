@@ -119,6 +119,8 @@ pub struct Settings {
     pub internet: bool,
     pub relay_url: String,
     pub relay_only: bool,
+    pub proxy_url: String,
+    pub bypass_tor: bool,
     pub contact_keys: HashMap<String, String>,
     pub contact_relays: HashMap<String, u8>,
     pub file_rate_kbps: u32,
@@ -179,6 +181,8 @@ impl Default for Settings {
             internet: true,
             relay_url: String::new(),
             relay_only: false,
+            proxy_url: String::new(),
+            bypass_tor: false,
             contact_keys: HashMap::new(),
             contact_relays: HashMap::new(),
             file_rate_kbps: 0,
@@ -639,6 +643,19 @@ impl Core {
             lan,
             key,
             relay: self.settings.contact_relays.get(&hex).copied(),
+            relay_url: None,
+        }
+    }
+
+    /// Приглашение с собственным ретранслятором (если задан), чтобы оба узла
+    /// шли через достижимый узел без зависимости от публичного DNS/relay.
+    pub fn invitation(&self) -> String {
+        let link = self.node.invitation();
+        let relay = self.settings.relay_url.trim();
+        if self.settings.internet && !relay.is_empty() {
+            network::vlan::with_relay(link, relay)
+        } else {
+            link
         }
     }
 
@@ -1219,7 +1236,7 @@ fn periodic(core: &Arc<Mutex<Core>>) {
         let profile = self_profile.clone();
         let storage = storage.clone();
         tokio::spawn(async move {
-            if node.connect_virtual(dest).await.is_err() {
+            if node.connect_virtual(dest.clone()).await.is_err() {
                 return;
             }
             let route = node

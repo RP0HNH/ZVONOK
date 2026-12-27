@@ -675,7 +675,7 @@ impl ZvonokApp {
                     self.cmd(Cmd::EnableInternet);
                     return;
                 }
-                ui.ctx().copy_text(c.node.invitation());
+                ui.ctx().copy_text(c.invitation());
                 c.toast("Приглашение скопировано", ToastKind::Info);
             }
         });
@@ -832,6 +832,19 @@ impl ZvonokApp {
         ui.collapsing("Свой ретранслятор (необязательно)", |ui| {
             ui.add(egui::TextEdit::singleline(&mut c.settings.relay_url).hint_text("https://relay.example.org"));
             ui.weak("Оставьте поле пустым для автоматического выбора публичного узла iroh. Изменения вступят в силу после перезапуска.");
+        });
+        ui.checkbox(&mut c.settings.bypass_tor, "Обход блокировок через Tor (из коробки)")
+            .on_hover_text(
+                "ZVONOK сам скачает Tor-Portable с GitHub, поднимет HTTP-туннель и пустит \
+                 relay-трафик через него (TLS 443). Перезапустите ZVONOK после включения.",
+            );
+        ui.collapsing("Прокси / обход ограничений (необязательно)", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut c.settings.proxy_url).hint_text("http://127.0.0.1:2080"));
+            ui.weak(
+                "HTTP/SOCKS‑прокси для relay‑трафика (например локальный Xray/sing‑box). \
+                 Включите «Только ретранслятор», чтобы весь трафик шёл через прокси поверх TLS 443. \
+                 Перезапустите ZVONOK после изменения.",
+            );
         });
         ui.collapsing("Дополнительно (порты вручную)", |ui| {
             ui.label(format!("Сейчас используются TCP {} и UDP {}.",c.actual_tcp_port, c.actual_voice_port));

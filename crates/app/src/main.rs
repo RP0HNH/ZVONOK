@@ -10,6 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adapter;
+mod bypass;
 mod core;
 mod datadir;
 mod md;
@@ -252,20 +253,32 @@ fn run() -> Result<()> {
     }
     let cmd_tx = core.lock().cmd_tx.clone();
     backend.run();
-    let (node, internet, relay, relay_only) = {
+    let (node, internet, relay, mut relay_only, mut proxy, bypass_tor) = {
         let c = core.lock();
         (
             c.node.clone(),
             c.settings.internet,
             c.settings.relay_url.trim().to_owned(),
             c.settings.relay_only,
+            c.settings.proxy_url.trim().to_owned(),
+            c.settings.bypass_tor,
         )
     };
     if internet {
         let core = core.clone();
         rt.spawn(async move {
+            if bypass_tor {
+                if let Some(p) = bypass::tor_proxy().await {
+                    proxy = p;
+                    relay_only = true;
+                }
+            }
             if let Err(e) = node
-                .start_overlay((!relay.is_empty()).then_some(relay.as_str()), relay_only)
+                .start_overlay(
+                    (!relay.is_empty()).then_some(relay.as_str()),
+                    relay_only,
+                    (!proxy.is_empty()).then_some(proxy.as_str()),
+                )
                 .await
             {
                 tracing::warn!(error=%e,"межсетевой транспорт не запустился");

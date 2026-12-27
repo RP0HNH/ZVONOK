@@ -35,7 +35,39 @@ pub fn invitation(key: &[u8; 32]) -> String {
     )
 }
 
+/// Отрезает хвост `?relay=`/`&relay=` (свой ретранслятор), если он есть.
+fn cut_relay(text: &str) -> &str {
+    for marker in ["?relay=", "&relay="] {
+        if let Some(pos) = text.find(marker) {
+            return &text[..pos];
+        }
+    }
+    text
+}
+
+/// URL своего ретранслятора из приглашения (`?relay=https://…`).
+pub fn relay_override(text: &str) -> Option<String> {
+    for marker in ["?relay=", "&relay="] {
+        if let Some(pos) = text.find(marker) {
+            let url = &text[pos + marker.len()..];
+            let url = url.split('&').next().unwrap_or(url);
+            if url.starts_with("https://") || url.starts_with("http://") {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Добавляет свой ретранслятор в приглашение, чтобы оба узла шли через
+/// достижимый узел без зависимости от публичного DNS/relay.
+pub fn with_relay(link: String, url: &str) -> String {
+    let sep = if link.contains('?') { '&' } else { '?' };
+    format!("{link}{sep}relay={url}")
+}
+
 pub fn split_invitation(text: &str) -> Result<(&str, Option<u8>)> {
+    let text = cut_relay(text);
     let Some((link, tag)) = text.split_once("?r=") else {
         return Ok((text, None));
     };
@@ -82,9 +114,10 @@ pub fn resolve(
 }
 
 /// Short addresses are only aliases. All services route by the full peer ID.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Destination {
     pub relay: Option<u8>,
+    pub relay_url: Option<String>,
     pub id: UserId,
     pub lan: Option<SocketAddr>,
     pub key: Option<[u8; 32]>,
@@ -141,10 +174,9 @@ impl Node {
             })
         };
         let _guard = lock.lock().await;
-        if self
-            .route(id)
-            .is_some_and(|p| p.media.is_none() || dest.lan.is_none())
-        {
+        if self.route(id).is_some_and(|p| {
+            !p.tx.is_closed() && (p.media.is_none() || dest.lan.is_none())
+        }) {
             return Ok(id);
         }
         if let Some(addr) = dest.lan.filter(|a| a.port() != 0) {
@@ -169,7 +201,8 @@ impl Node {
             crypto::user_id_from_public_key(&key) == id,
             "Код не принадлежит выбранному профилю"
         );
-        self.connect_with_hint(key, dest.relay).await
+        self.connect_with_hint(key, dest.relay, dest.relay_url.as_deref())
+            .await
     }
 }
 
